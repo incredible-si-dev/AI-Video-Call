@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "standin"
+version = "0.1.0"
+description = "Orchestrator for the AI stand-in video call bot"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy",
+    "onnxruntime",
+    "pyyaml",
+    "httpx",
+    "aiohttp",
+    "aiortc",
+    "pypdf",
+    "python-docx",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[tool.setuptools.packages.find]
+include = ["standin*"]
+
+[tool.setuptools.package-data]
+standin = ["server/static/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

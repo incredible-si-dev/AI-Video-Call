@@ -1,0 +1,18 @@
+# secrets and local state
+.env
+*.env
+!.env.example
+data/
+client/config.yaml
+
+# reference media (the Client's face/voice never goes into git)
+media/
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/

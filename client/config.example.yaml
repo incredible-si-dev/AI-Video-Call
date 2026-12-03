@@ -1,0 +1,58 @@
+# Copy to config.yaml (which is gitignored) and edit. Unknown keys are an error.
+
+server:
+  # The orchestrator on the GPU server, reached over Tailscale.
+  url: "http://100.64.0.10:8080"
+
+audio:
+  # Substring of the speaker/headset the call app plays to. The client records what that device plays
+  # (WASAPI loopback). Empty = the Windows default output device.
+  capture_device: ""
+  # Substring of the playback device that feeds the virtual microphone (VB-Cable). In the call app,
+  # choose "CABLE Output" as the microphone.
+  output_device: "CABLE Input"
+  # Jitter buffer for the bot's voice: starts playing after this much audio is buffered ...
+  jitter_target_ms: 60
+  # ... and drops the backlog when more than this is buffered, so latency cannot creep up.
+  jitter_max_ms: 300
+
+video:
+  # Virtual camera (OBS Virtual Camera) frame size and rate. In the call app choose "OBS Virtual Camera".
+  width: 1280
+  height: 720
+  fps: 25
+
+takeover:
+  # While you have taken over, your real devices are passed through to the virtual mic/camera so the
+  # call app needs no device switching. Leave empty to output silence / a dark frame instead (then
+  # switch devices manually in the call app; see the README).
+  mic_device: ""        # substring of your real microphone name, e.g. "Microphone (USB"
+  webcam_index: null    # OpenCV camera index of your real webcam (0, 1, ...), or null
+
+hotkeys:
+  # pynput syntax: <ctrl>, <alt>, <shift>, <cmd>, or single characters.
+  mute: "<ctrl>+<alt>+m"
+  takeover: "<ctrl>+<alt>+t"
+  redisclose: "<ctrl>+<alt>+d"
+
+file_agent:
+  # Read-only file server the orchestrator uses to index folders you allow.
+  enabled: false
+  # Set this to this PC's Tailscale IP (tailscale ip -4) so only the tailnet can reach it.
+  host: "127.0.0.1"
+  port: 8765
+  # Shared secret; must equal PC_AGENT_TOKEN on the orchestrator. May instead come from the
+  # PC_AGENT_TOKEN environment variable. The agent refuses to start with an empty token.
+  token: ""
+  max_file_mb: 2
+  # Only these folders are ever served. name must be unique; kind is code | docs | chat.
+  roots: []
+  #  - name: notes
+  #    path: 'C:\Users\me\Documents\Notes'
+  #    kind: docs
+  #  - name: projects
+  #    path: 'C:\Users\me\src'
+  #    kind: code
+  #  - name: telegram-export
+  #    path: 'C:\Users\me\Downloads\Telegram Desktop\ChatExport'
+  #    kind: chat

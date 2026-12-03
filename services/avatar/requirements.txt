@@ -1,0 +1,27 @@
+# Pins follow MuseTalk's own README ("Installation") and requirements.txt at commit c7513c27 (see Dockerfile and
+# README.md). The inference stack needs torch 2.0.1, so the CUDA 11.8 wheels are used; they bundle their own
+# CUDA/cuDNN libraries and run on the host driver under the CUDA 12.4 base image.
+--extra-index-url https://download.pytorch.org/whl/cu118
+# Prebuilt mmcv 2.0.1 ops for torch 2.0.x / CUDA 11.8 / cp310 (what `mim install "mmcv==2.0.1"` resolves to).
+--find-links https://download.openmmlab.com/mmcv/dist/cu118/torch2.0.0/index.html
+
+aiohttp==3.14.5
+numpy==1.23.5
+torch==2.0.1+cu118
+torchvision==0.15.2+cu118
+
+# musetalk/models, musetalk/utils (MuseTalk requirements.txt, inference subset)
+diffusers==0.30.2
+accelerate==0.28.0
+transformers==4.39.2
+huggingface_hub==0.30.2
+librosa==0.11.0
+soundfile==0.12.1
+einops==0.8.1
+opencv-python==4.9.0.80
+
+# DWPose (README: mim install mmengine / mmcv==2.0.1 / mmdet==3.1.0 / mmpose==1.1.0). mmengine is unpinned upstream.
+mmengine==0.10.4
+mmcv==2.0.1
+mmdet==3.1.0
+mmpose==1.1.0

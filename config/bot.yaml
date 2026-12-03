@@ -1,0 +1,79 @@
+# Behaviour of the stand-in. Secrets go in .env, never here.
+# Every key is optional; unknown keys are rejected so typos surface at start-up.
+# There is no setting that turns the AI notice off.
+
+owner:
+  name: "Vlad"            # how the bot refers to the person it stands in for
+
+bot:
+  name: "Vlad's assistant"
+  # Greeting spoken on joining. The AI-stand-in notice is added after it automatically.
+  opening_line: "Hi everyone, thanks for having me."
+  language: "en"
+  persona_file: "system_prompt.md"
+  style_examples_file: "style_examples.md"
+  blocked_topics:
+    - name: "salary and compensation"
+      keywords: ["salary", "compensation", "pay rise", "bonus"]
+    - name: "legal matters"
+      keywords: ["lawsuit", "legal action", "contract terms"]
+
+engines:                  # fake and real engines can be mixed
+  vad: fake               # fake | silero
+  stt: fake               # fake | faster-whisper   (stt container)
+  llm: fake               # fake | vllm             (vLLM, OpenAI-compatible)
+  tts: fake               # fake | kokoro | piper   (tts container)
+  avatar: fake            # fake | musetalk         (avatar container; until it is ready the call shows a still frame)
+  embedder: fake          # fake | bge-m3           (embed container; changing it rebuilds the knowledge index)
+  # vad_model_path: /models/vad/silero/silero_vad.onnx
+  # endpoints:            # defaults shown; llm.model must equal vLLM's --served-model-name
+  #   llm: http://vllm:8000
+  #   stt: http://stt:9001
+  #   tts: http://tts:9002
+  #   embed: http://embed:9003
+  #   avatar: http://avatar:9004
+
+turns:
+  end_silence_ms: 600     # silence that ends a participant's turn (counts towards the 2-4 s target)
+  barge_in: true
+  echo_threshold: 0.55    # how closely incoming audio must match the bot's own voice to be ignored
+
+lookup:                   # never go silent during long lookups
+  first_filler_s: 1.5
+  second_filler_s: 5.0
+  give_up_s: 10.0
+
+web_search:
+  enabled: true
+  searxng_url: "http://searxng:8080"
+  timeout_s: 4.0
+
+knowledge:
+  enabled: true
+  sync_interval_minutes: 0        # 0 = only when you run the sync command
+  owner_names: ["Vlad", "Vladyslav"]   # the owner's names in chat exports; others' messages are private
+  github:
+    repos: []                     # e.g. ["owner/repo"]; needs GITHUB_TOKEN in .env
+  pc_agent:
+    url: ""                       # e.g. "http://100.64.0.2:8765" (the Windows client over Tailscale)
+  server_folders: []              # e.g. [{path: /srv/notes, kind: docs, name: notes}]
+
+postcall:
+  save_transcript: true           # false: only the summary and timings are kept
+  retention_days: 0               # 0 = keep call folders for ever
+  add_to_memory: true
+  telegram:
+    enabled: false
+    chat_id: ""
+  email:
+    enabled: false
+    to: ""
+    sender: ""
+    smtp_host: ""
+    smtp_port: 587
+    smtp_user: ""
+
+server:
+  host: "127.0.0.1"               # on the VPS set the Tailscale address; never 0.0.0.0
+  port: 8080
+  reconnect_grace_s: 60

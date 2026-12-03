@@ -1,0 +1,11 @@
+# Questions for the latency benchmark (deploy/standin bench). One per line; # lines are ignored.
+# The TTS service speaks each one into the call. Mix short answers with ones that need a lookup,
+# and replace these with questions typical of your own meetings.
+How is the project going?
+What did you work on yesterday?
+Are there any blockers right now?
+Can you give me a quick status on the release?
+What's the weather like in London today?
+Is this a real person or an AI?
+What does the README in the main repo say about setup?
+Thanks, that's all from me.

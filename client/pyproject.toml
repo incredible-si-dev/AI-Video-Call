@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "standin_client"
+version = "0.1.0"
+description = "Windows thin client for the AI stand-in video call bot"
+requires-python = ">=3.11"
+dependencies = [
+    "aiortc>=1.9",
+    "aiohttp>=3.9",
+    "av>=12",
+    "numpy>=1.26",
+    "PyYAML>=6",
+]
+
+[project.optional-dependencies]
+devices = [
+    "PyAudioWPatch",
+    "sounddevice",
+    "pyvirtualcam",
+    "opencv-python",
+    "pynput",
+]
+dev = ["pytest", "pytest-asyncio"]
+
+[tool.setuptools.packages.find]
+include = ["standin_client*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]

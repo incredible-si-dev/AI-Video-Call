@@ -1,0 +1,151 @@
+# Model manifest read by deploy/fetch_models.py (YAML). Targets are relative to ${MODELS_DIR}.
+#
+#   source: hf      Hugging Face repo. `include` globs limit what is fetched (empty = everything).
+#                   `revision` is a commit hash (resolved 2026-12-02) so re-runs are reproducible.
+#   source: url     Plain HTTPS file. `sha256` is required (verified after download).
+#   source: gdrive  Google Drive file id (gdown). No checksum could be determined: see TODO.
+#   group: core     always fetched;  group: avatar  only with --with-avatar.
+#
+# A marker file .standin-complete.json is written into each target only after the
+# download was verified; a later run with an unchanged entry skips it without network.
+# Change a revision/include here and the entry is fetched again.
+
+models:
+  - name: llm-qwen3-32b-awq
+    group: core
+    source: hf
+    repo: Qwen/Qwen3-32B-AWQ                 # Apache-2.0 on the repo card
+    revision: 0499c3ac83fdef8810b907a23894ba91e95eddd8
+    target: llm/Qwen3-32B-AWQ
+    include: []
+
+  # faster-whisper's own alias "large-v3-turbo" maps to mobiuslabsgmbh/faster-whisper-large-v3-turbo;
+  # that repo has been renamed on the Hub (it redirects to dropbox-dash/...), so the
+  # canonical name is used here. Same files (model.bin 1,617,884,929 bytes), MIT.
+  - name: stt-faster-whisper-large-v3-turbo
+    group: core
+    source: hf
+    repo: dropbox-dash/faster-whisper-large-v3-turbo
+    revision: 0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf
+    target: stt/faster-whisper-large-v3-turbo
+    include: []
+
+  - name: tts-kokoro
+    group: core
+    source: hf
+    repo: hexgrad/Kokoro-82M                 # Apache-2.0 on the repo card
+    revision: f3ff3571791e39611d31c381e3a41a3af07b4987
+    target: tts/kokoro
+    include: ["config.json", "kokoro-v1_0.pth", "voices/*", "README.md", "VOICES.md"]
+
+  - name: tts-piper-lessac-medium
+    group: core
+    source: hf
+    repo: rhasspy/piper-voices               # repo tagged MIT; each voice has its own dataset licence
+    revision: 670c4b326e8dfbdbbe6c14a9c5f56d4bb93dcd05
+    target: tts/piper
+    include:
+      - "en/en_US/lessac/medium/en_US-lessac-medium.onnx"
+      - "en/en_US/lessac/medium/en_US-lessac-medium.onnx.json"
+      - "en/en_US/lessac/medium/MODEL_CARD"
+
+  - name: embed-bge-m3
+    group: core
+    source: hf
+    repo: BAAI/bge-m3                        # MIT
+    revision: 5617a9f61b028005a4858fdac845db406aefb181
+    target: embed/bge-m3
+    # PyTorch weights + tokenizer + sentence-transformers/FlagEmbedding side files.
+    # The onnx/ folder (2.3 GB), images and README images are skipped.
+    include:
+      - "config.json"
+      - "config_sentence_transformers.json"
+      - "modules.json"
+      - "sentence_bert_config.json"
+      - "1_Pooling/config.json"
+      - "pytorch_model.bin"
+      - "colbert_linear.pt"
+      - "sparse_linear.pt"
+      - "sentencepiece.bpe.model"
+      - "special_tokens_map.json"
+      - "tokenizer.json"
+      - "tokenizer_config.json"
+      - "README.md"
+
+  # Silero VAD v6.3 ONNX. The GitHub releases carry no assets, so the file is taken from
+  # the tagged source tree (the same file the silero-vad pip package ships as package data).
+  - name: vad-silero-v6.3
+    group: core
+    source: url
+    url: https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx
+    sha256: f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31
+    size: 2204103
+    target: vad/silero
+    filename: silero_vad.onnx
+
+  # ------------------------------------------------------------------ avatar (M3), --with-avatar only
+  # Layout follows MuseTalk's README "organized in models" tree; the target dir plays
+  # the role of MuseTalk's ./models. Checked against services/avatar (MuseTalk commit c7513c27): the avatar
+  # service symlinks this dir as ./models, no change of layout needed. (The S3FD face detector weights are
+  # not here: they are fetched at image build time, see services/avatar/Dockerfile.)
+  # Only the 1.5 weights are fetched (musetalk/ v1.0 is not needed for MuseTalk 1.5; add it if M3 needs it).
+  - name: avatar-musetalk-v15
+    group: avatar
+    source: hf
+    repo: TMElyralab/MuseTalk                # MIT (LICENSE.txt in repo; see NOTICE for bundled components)
+    revision: c9ac4cdcedcae22c186fbbf67261961e246c4760
+    target: avatar/musetalk
+    include: ["musetalkV15/musetalk.json", "musetalkV15/unet.pth", "LICENSE.txt", "NOTICE"]
+
+  - name: avatar-sd-vae-ft-mse
+    group: avatar
+    source: hf
+    repo: stabilityai/sd-vae-ft-mse          # card says MIT
+    revision: 31f26fdeee1355a5c34592e401dd41e45d25a493
+    target: avatar/musetalk/sd-vae
+    include: ["config.json", "diffusion_pytorch_model.bin"]
+
+  - name: avatar-whisper-tiny
+    group: avatar
+    source: hf
+    repo: openai/whisper-tiny                # Apache-2.0 (card)
+    revision: 169d4a4341b33bc18d8881c4b69c2e104e1cc0af
+    target: avatar/musetalk/whisper
+    include: ["config.json", "pytorch_model.bin", "preprocessor_config.json"]
+
+  - name: avatar-dwpose
+    group: avatar
+    source: hf
+    repo: yzd-v/DWPose                       # Apache-2.0 (card)
+    revision: 1a7144101628d69ee7a3768d1ee3a094070dc388
+    target: avatar/musetalk/dwpose
+    include: ["dw-ll_ucoco_384.pth"]
+
+  - name: avatar-syncnet
+    group: avatar
+    source: hf
+    repo: ByteDance/LatentSync               # CreativeML OpenRAIL++ (card): has use restrictions, see THIRD_PARTY_LICENSES.md
+    revision: 405eda8eab9f65c1a6e0c292a5dee5a08089e2ae
+    target: avatar/musetalk/syncnet
+    include: ["latentsync_syncnet.pt"]
+
+  - name: avatar-face-parse-resnet18
+    group: avatar
+    source: url
+    url: https://download.pytorch.org/models/resnet18-5c106cde.pth
+    sha256: 5c106cde386e87d4033832f2996f5493238eda96ccf559d1d62760c4de0613f8
+    size: 46827520
+    target: avatar/musetalk/face-parse-bisent
+    filename: resnet18-5c106cde.pth
+
+  # TODO: no checksum or size could be determined for this file (Google Drive link taken from
+  # the MuseTalk README / download_weights.sh). After the first successful download, record
+  # the sha256 here. Google Drive may refuse with a quota error: then download it manually
+  # (README link) and put it at ${MODELS_DIR}/avatar/musetalk/face-parse-bisent/79999_iter.pth.
+  - name: avatar-face-parse-bisent
+    group: avatar
+    source: gdrive
+    gdrive_id: 154JgKpzCPW82qINcVieuPH3fZ2e0P812
+    sha256: null   # TODO pin
+    target: avatar/musetalk/face-parse-bisent
+    filename: 79999_iter.pth

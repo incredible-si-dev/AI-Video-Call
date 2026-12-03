@@ -1,0 +1,17 @@
+# Pinned to the versions installed in the project venv (Python 3.13); also runs on 3.11.
+aiortc==1.17.1
+aiohttp==3.14.5
+av==19.0.2
+numpy==2.5.5
+PyYAML==6.0.4
+
+# Hardware / GUI libraries (imported lazily by the client)
+PyAudioWPatch==0.2.12.9
+sounddevice==0.5.6
+pyvirtualcam==0.15.0
+opencv-python==5.1.0.95
+pynput==1.8.2
+
+# Tests
+pytest==9.2.0
+pytest-asyncio==1.5.0

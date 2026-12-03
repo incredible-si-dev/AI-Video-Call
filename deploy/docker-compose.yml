@@ -1,0 +1,264 @@
+# AI stand-in VPS stack (milestone M1).
+#
+# Run it through deploy/standin (or pass the same flags by hand):
+#   docker compose --project-directory deploy --env-file .env -f deploy/docker-compose.yml up -d
+# Compose only auto-loads ".env" from the project directory, which is deploy/ here,
+# and the secrets file lives at the repository root, hence --env-file.
+#
+# Network exposure: only the orchestrator is published, and only on the Tailscale
+# address. Everything else is reachable on the internal compose network only.
+
+name: standin
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-gpu: &gpu
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: 1
+          capabilities: [gpu]
+
+# The model services read their weights from the persistent volume and never
+# download anything at run time.
+x-model-env: &model-env
+  MODELS_DIR: /models
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+
+services:
+  # ---------------------------------------------------------------- LLM
+  # Pinned: v0.32.0-cu129 (CUDA 12.9 build, needs NVIDIA driver >= 575; the plain
+  # v0.32.0 tag is built for CUDA 13.0 and needs driver >= 580).
+  # Keep --gpu-memory-utilization explicit: from v0.34 the default changed to 1.0
+  # (extensible KV cache), which would starve the other GPU services.
+  vllm:
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.32.0-cu129}
+    # The image entrypoint is "vllm serve", so command starts with the model path.
+    command:
+      - /models/llm/Qwen3-32B-AWQ
+      - --served-model-name
+      - qwen3-32b-awq
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --quantization
+      - awq_marlin
+      - --max-model-len
+      - "16384"
+      - --gpu-memory-utilization
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.50}"
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - hermes
+      - --enable-prefix-caching
+    restart: unless-stopped
+    ipc: host
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+    volumes:
+      - ${MODELS_DIR:-/data/models}:/models:ro
+    deploy: *gpu
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 10
+      start_period: 900s   # weights load from the volume: several minutes on a cold start
+    logging: *logging
+
+  # ---------------------------------------------------------------- web search
+  # SearXNG is AGPL-3.0: run unmodified (only settings.yml is mounted).
+  searxng:
+    image: searxng/searxng:${SEARXNG_IMAGE_TAG:-2026.12.1-21ec6283b}
+    restart: unless-stopped
+    environment:
+      SEARXNG_SECRET: "${SEARXNG_SECRET:?SEARXNG_SECRET is empty, run deploy/setup.sh or put a random value in .env}"
+      SEARXNG_LIMITER: "false"
+      SEARXNG_PORT: "8080"
+      SEARXNG_BIND_ADDRESS: 0.0.0.0
+      FORCE_OWNERSHIP: "false"   # do not chown the mounted settings file
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+      - searxng-data:/var/cache/searxng
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 30s
+    logging: *logging
+
+  # ---------------------------------------------------------------- speech and embeddings
+  # These start after vLLM is healthy so that vLLM's start-up memory profiling
+  # is not disturbed by other processes allocating VRAM at the same time.
+  stt:
+    build:
+      context: ../services/stt
+    image: standin/stt:${STANDIN_IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *model-env
+    volumes:
+      - ${MODELS_DIR:-/data/models}:/models:ro
+    deploy: *gpu
+    depends_on:
+      vllm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9001/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 120s
+    logging: *logging
+
+  tts:
+    build:
+      context: ../services/tts
+    image: standin/tts:${STANDIN_IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *model-env
+    volumes:
+      - ${MODELS_DIR:-/data/models}:/models:ro
+    deploy: *gpu   # optional for Kokoro/Piper; the service decides whether to use it
+    depends_on:
+      vllm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9002/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 90s
+    logging: *logging
+
+  embed:
+    build:
+      context: ../services/embed
+    image: standin/embed:${STANDIN_IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *model-env
+    volumes:
+      - ${MODELS_DIR:-/data/models}:/models:ro
+    deploy: *gpu
+    depends_on:
+      vllm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9003/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 120s
+    logging: *logging
+
+  # Milestone M3. Enable with COMPOSE_PROFILES=avatar. The owner's reference video goes to
+  # ${DATA_DIR}/avatar/reference.mp4 (without it the service stays up with ready=false: add it, then restart the avatar service);
+  # prepared data is cached under ${DATA_DIR}/avatar/cache (needs to be writable by uid 10001).
+  avatar:
+    profiles: [avatar]
+    build:
+      context: ../services/avatar
+    image: standin/avatar:${STANDIN_IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *model-env
+      AVATAR_REFERENCE: /data/avatar/reference.mp4
+      AVATAR_CACHE_DIR: /data/avatar/cache
+    volumes:
+      - ${MODELS_DIR:-/data/models}:/models:ro
+      - ${DATA_DIR:-/data/standin}/avatar:/data/avatar
+    deploy: *gpu
+    depends_on:
+      vllm:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9004/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 180s
+    logging: *logging
+
+  # ---------------------------------------------------------------- orchestrator
+  orchestrator:
+    build:
+      context: ../orchestrator
+    image: standin/orchestrator:${STANDIN_IMAGE_TAG:-local}
+    command:
+      - python
+      - -m
+      - standin.server
+      - --config
+      - /app/config/bot.yaml
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    restart: unless-stopped
+    user: "${STANDIN_UID:-10001}:${STANDIN_GID:-10001}"
+    # Secrets (TELEGRAM_BOT_TOKEN, SMTP_PASSWORD, GITHUB_TOKEN, PC_AGENT_TOKEN, ...)
+    # arrive as environment variables. Note this passes the whole .env, including
+    # TAILSCALE_AUTHKEY if you left it there: blank it after the first join.
+    env_file:
+      - ../.env
+    volumes:
+      - ../config:/app/config:ro
+      - ${DATA_DIR:-/data/standin}:/app/data
+      # Silero VAD runs in this process (engines.vad_model_path, default /models/vad/silero/silero_vad.onnx).
+      - ${MODELS_DIR:-/data/models}:/models:ro
+    ports:
+      - "${TAILSCALE_IP:?TAILSCALE_IP is not set: join Tailscale first (deploy/standin fills it in from tailscale ip -4)}:8080:8080"
+    depends_on:
+      vllm:
+        condition: service_healthy
+      searxng:
+        condition: service_healthy
+      stt:
+        condition: service_healthy
+      tts:
+        condition: service_healthy
+      embed:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 20s
+    logging: *logging
+
+  # ---------------------------------------------------------------- debug only
+  # M1 acceptance from a laptop on the tailnet:
+  #   COMPOSE_PROFILES=debug deploy/standin up   ->   http://<tailscale-ip>:8000/v1/models
+  # A plain TCP relay, because a profile cannot add ports to another service.
+  vllm-debug-port:
+    profiles: [debug]
+    image: alpine/socat:${SOCAT_IMAGE_TAG:-1.8.0.3}
+    command: ["tcp-listen:8000,fork,reuseaddr", "tcp-connect:vllm:8000"]
+    restart: unless-stopped
+    ports:
+      - "${TAILSCALE_IP:?TAILSCALE_IP is not set}:8000:8000"
+    depends_on:
+      vllm:
+        condition: service_healthy
+    logging: *logging
+
+volumes:
+  searxng-data:

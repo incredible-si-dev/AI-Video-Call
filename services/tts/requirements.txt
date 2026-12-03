@@ -1,0 +1,7 @@
+--extra-index-url https://download.pytorch.org/whl/cu124
+aiohttp==3.14.5
+numpy==1.26.4
+torch==2.6.0
+transformers==4.49.0
+kokoro==0.9.4
+piper-tts==1.8.0

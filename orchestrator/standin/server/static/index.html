@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stand-in test page</title>
+<style>
+  :root { --bg:#f6f7f9; --panel:#fff; --text:#1c2330; --muted:#5d6878; --line:#d9dee6; --accent:#2f6fde; --bad:#c0392b; --ok:#1e8e5a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#12161d; --panel:#1b212b; --text:#e6eaf0; --muted:#98a3b3; --line:#2c3543; --accent:#6ea0ff; --bad:#ff7b6b; --ok:#5fd39a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--text); font:15px/1.45 system-ui, sans-serif; }
+  h1 { font-size:18px; margin:0 0 4px; }
+  p.note { margin:0 0 14px; color:var(--muted); }
+  .grid { display:grid; gap:14px; grid-template-columns:minmax(260px, 360px) 1fr; align-items:start; }
+  @media (max-width: 760px) { .grid { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  video { width:100%; aspect-ratio:1; background:#000; border-radius:6px; display:block; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  button { font:inherit; padding:7px 12px; border-radius:6px; border:1px solid var(--line); background:var(--panel); color:var(--text); cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.45; cursor:default; }
+  button[aria-pressed="true"] { border-color:var(--bad); color:var(--bad); }
+  input[type=text] { flex:1; min-width:0; font:inherit; padding:7px 9px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--text); }
+  .badge { display:inline-block; padding:2px 9px; border-radius:999px; border:1px solid var(--line); font-weight:600; }
+  .badge.speaking { color:var(--ok); border-color:var(--ok); }
+  .badge.thinking { color:var(--accent); border-color:var(--accent); }
+  .badge.error, .badge.off { color:var(--bad); border-color:var(--bad); }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0 0 8px; }
+  #log { height:300px; overflow:auto; }
+  #log div { padding:3px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+  #log .bot b { color:var(--accent); }
+  #log .sys { color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:4px 6px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th:first-child, td:first-child { text-align:left; }
+  .scroll { overflow-x:auto; }
+  .stats { color:var(--muted); margin-top:8px; }
+</style>
+</head>
+<body>
+<h1>Stand-in test page</h1>
+<p class="note">Talk into the microphone as if you were a call participant. Use headphones, or the bot will hear itself.</p>
+<div class="grid">
+  <div class="panel">
+    <video id="video" autoplay playsinline></video>
+    <div class="row">
+      <span>Link: <span id="link" class="badge off">disconnected</span></span>
+      <span>Bot: <span id="state" class="badge">idle</span></span>
+    </div>
+    <div class="row">
+      <button id="start" class="primary">Connect and start</button>
+      <button id="stop" disabled>Stop call</button>
+    </div>
+    <div class="row">
+      <button id="mute" aria-pressed="false" disabled>Mute</button>
+      <button id="takeover" aria-pressed="false" disabled>Takeover</button>
+      <button id="redisclose" disabled>Re-disclose</button>
+    </div>
+    <div class="row">
+      <input id="text" type="text" placeholder="Type what a participant says" aria-label="Participant text">
+      <button id="send" disabled>Send</button>
+    </div>
+  </div>
+  <div>
+    <div class="panel">
+      <h2>Transcript</h2>
+      <div id="log"></div>
+    </div>
+    <div class="panel" style="margin-top:14px">
+      <h2>Response time per turn (ms)</h2>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Turn</th><th>At client</th><th>Server</th><th>VAD wait</th><th>STT</th><th>LLM first token</th><th>First sentence</th><th>TTS</th><th>Avatar</th><th>Playout</th><th>First audio</th></tr></thead>
+          <tbody id="turns"></tbody>
+        </table>
+      </div>
+      <div class="stats" id="stats">No turns yet. "At client" runs from the end of the participant's speech to the first bot audio heard here, including the VAD silence wait.</div>
+    </div>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const now = () => performance.timeOrigin + performance.now();
+let pc = null, ch = null, mic = null, pingTimer = null, audioCtx = null, analyser = null, probeTimer = null;
+let offsets = [], offset = 0, armed = null, muted = false, takeover = false;
+const clientMs = [];
+
+function log(cls, who, text) {
+  const d = document.createElement('div');
+  d.className = cls;
+  const b = document.createElement('b');
+  b.textContent = who + ': ';
+  d.append(b, text);
+  $('log').append(d);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+function setLink(text, cls) { $('link').textContent = text; $('link').className = 'badge ' + cls; }
+function setButtons(on) {
+  for (const id of ['stop', 'mute', 'takeover', 'redisclose', 'send']) $(id).disabled = !on;
+  $('start').disabled = on;
+}
+function send(obj) { if (ch && ch.readyState === 'open') ch.send(JSON.stringify(obj)); }
+function median(a) { const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
+function p90(a) { const s = [...a].sort((x, y) => x - y); return s[Math.max(0, Math.ceil(s.length * 0.9) - 1)]; }
+function row(turn) {
+  let r = document.getElementById('turn-' + turn);
+  if (!r) {
+    r = document.createElement('tr'); r.id = 'turn-' + turn;
+    for (let i = 0; i < 11; i++) r.append(document.createElement('td'));
+    r.cells[0].textContent = turn;
+    $('turns').prepend(r);
+  }
+  return r;
+}
+
+function onMessage(ev) {
+  let m; try { m = JSON.parse(ev.data); } catch { return; }
+  if (m.type === 'pong') {
+    const t3 = now();
+    offsets.push({ rtt: t3 - m.t0, off: m.t1 - (m.t0 + t3) / 2 });
+    offsets = offsets.slice(-8);
+    offset = offsets.reduce((a, b) => (b.rtt < a.rtt ? b : a)).off;
+  } else if (m.type === 'state') {
+    const label = m.paused ? 'paused (takeover)' : m.muted ? 'muted' : m.state;
+    $('state').textContent = label; $('state').className = 'badge ' + m.state;
+  } else if (m.type === 'session') {
+    log('sys', 'system', (m.resumed ? 'Rejoined call ' : 'Call ') + m.id + (m.resumed ? '' : ' started'));
+  } else if (m.type === 'transcript') {
+    log(m.role === 'bot' ? 'bot' : 'user', m.role === 'bot' ? 'Stand-in' : 'Participant', m.text + (m.interrupted ? ' [interrupted]' : ''));
+  } else if (m.type === 'turn_eos') {
+    armed = { turn: m.turn, t: m.t };
+    row(m.turn);
+  } else if (m.type === 'metrics') {
+    const r = row(m.turn), s = m.stages || {};
+    const cols = [null, null, m.eos_to_audio_ms, s.vad_wait, s.stt, s.llm_first_token, s.llm_first_sentence, s.tts, s.avatar, s.playout];
+    cols.forEach((v, i) => { if (v != null) r.cells[i].textContent = Math.round(v); });
+    r.cells[10].textContent = m.first_audio_kind || '';
+  } else if (m.type === 'error') {
+    log('sys', 'error', m.message);
+  }
+}
+
+function probe() {
+  if (!analyser || !armed) return;
+  const buf = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(buf);
+  let sum = 0; for (const v of buf) sum += v * v;
+  if (Math.sqrt(sum / buf.length) < 0.004) return;
+  const ms = now() + offset - armed.t;
+  row(armed.turn).cells[1].textContent = Math.round(ms);
+  send({ type: 'client_latency', turn: armed.turn, ms });
+  clientMs.push(ms);
+  $('stats').textContent = `At client: median ${Math.round(median(clientMs))} ms, p90 ${Math.round(p90(clientMs))} ms over ${clientMs.length} turns.`;
+  armed = null;
+}
+
+async function connect() {
+  setLink('connecting', '');
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  } catch (e) {
+    setLink('no microphone', 'off');
+    log('sys', 'error', 'Microphone unavailable (' + e.name + '). Over a network address the page must be served over HTTPS; you can still type participant text.');
+    mic = null;
+  }
+  pc = new RTCPeerConnection({ iceServers: [] });
+  if (mic) pc.addTransceiver(mic.getAudioTracks()[0], { direction: 'sendrecv', streams: [mic] });
+  else pc.addTransceiver('audio', { direction: 'sendrecv' });
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  ch = pc.createDataChannel('control');
+  ch.onmessage = onMessage;
+  ch.onopen = () => {
+    send({ type: 'start' });
+    pingTimer = setInterval(() => send({ type: 'ping', t0: now() }), 3000);
+    send({ type: 'ping', t0: now() });
+    setButtons(true);
+  };
+  const remote = new MediaStream();
+  $('video').srcObject = remote;
+  pc.ontrack = ev => {
+    remote.addTrack(ev.track);
+    if (ev.track.kind === 'audio') {
+      audioCtx = new AudioContext();
+      analyser = audioCtx.createAnalyser(); analyser.fftSize = 512;
+      audioCtx.createMediaStreamSource(new MediaStream([ev.track])).connect(analyser);
+      probeTimer = setInterval(probe, 10);
+    }
+  };
+  pc.onconnectionstatechange = () => {
+    const s = pc.connectionState;
+    setLink(s, s === 'connected' ? 'speaking' : (s === 'failed' || s === 'closed' ? 'off' : ''));
+    if (s === 'failed' || s === 'closed') cleanup();
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(res => {
+    if (pc.iceGatheringState === 'complete') return res();
+    pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && res());
+    setTimeout(res, 2000);
+  });
+  const resp = await fetch('/api/offer', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type, client: 'web' }),
+  });
+  if (!resp.ok) { log('sys', 'error', 'Server refused the offer (HTTP ' + resp.status + ')'); cleanup(); return; }
+  await pc.setRemoteDescription(await resp.json());
+}
+
+function cleanup() {
+  clearInterval(pingTimer); clearInterval(probeTimer);
+  if (mic) mic.getTracks().forEach(t => t.stop());
+  if (audioCtx) audioCtx.close();
+  if (pc) pc.close();
+  pc = ch = mic = audioCtx = analyser = null; armed = null;
+  setButtons(false); setLink('disconnected', 'off');
+}
+
+$('start').onclick = () => connect().catch(e => { log('sys', 'error', String(e)); cleanup(); });
+$('stop').onclick = () => { send({ type: 'stop' }); setTimeout(cleanup, 500); };
+$('mute').onclick = () => { muted = !muted; $('mute').setAttribute('aria-pressed', muted); send({ type: 'mute', on: muted }); };
+$('takeover').onclick = () => { takeover = !takeover; $('takeover').setAttribute('aria-pressed', takeover); send({ type: 'takeover', on: takeover }); };
+$('redisclose').onclick = () => send({ type: 'redisclose' });
+function sendText() { const v = $('text').value.trim(); if (v) { send({ type: 'inject_text', text: v }); $('text').value = ''; } }
+$('send').onclick = sendText;
+$('text').onkeydown = e => { if (e.key === 'Enter') sendText(); };
+</script>
+</body>
+</html>

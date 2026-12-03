@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Control script for the stand-in stack on the GPU VM.
+#
+#   deploy/standin up | down | status | logs [service] | sync | vram | update
+#
+# Wraps docker compose with the right project directory and the repo-root .env.
+# Set COMPOSE_PROFILES (or put it in .env) to enable optional services:
+#   COMPOSE_PROFILES=avatar    the MuseTalk avatar service (milestone M3)
+#   COMPOSE_PROFILES=debug     also publish vLLM :8000 on the Tailscale address
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(dirname "$SCRIPT_DIR")"
+ENV_FILE="$ROOT/.env"
+COMPOSE_FILE="$SCRIPT_DIR/docker-compose.yml"
+
+die() { echo "error: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: deploy/standin <command> [args]
+
+  up             Start the stack (docker compose up -d); extra args go to compose
+  down           Stop and remove the containers (models and data stay on disk)
+  status         Container health, then GPU memory per process
+  logs [svc...]  Follow logs (all services, or the named ones)
+  sync           Ask the orchestrator to re-sync the knowledge index
+  vram           GPU memory summary
+  bench [args]   Latency benchmark: a test call that asks config/bench_questions.txt
+                 (not during a real call; report saved under DATA_DIR/bench)
+  update         git pull, pull images, rebuild, restart
+EOF
+}
+
+env_get() {
+  local key=$1 val
+  [[ -f $ENV_FILE ]] || return 0
+  val="$(grep -E "^${key}=" "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
+  val="${val%$'\r'}"; val="${val#\"}"; val="${val%\"}"; val="${val#\'}"; val="${val%\'}"
+  printf '%s' "$val"
+}
+
+[[ $# -ge 1 ]] || { usage; exit 2; }
+cmd=$1
+shift
+case "$cmd" in -h | --help | help) usage; exit 0 ;; esac
+
+[[ -f $ENV_FILE ]] || die "$ENV_FILE not found: run sudo deploy/setup.sh first"
+
+# The orchestrator is published on the Tailscale address only. Use .env, else ask Tailscale.
+if [[ -z ${TAILSCALE_IP:-} ]]; then
+  TAILSCALE_IP="$(env_get TAILSCALE_IP)"
+  if [[ -z $TAILSCALE_IP ]] && command -v tailscale >/dev/null 2>&1; then
+    TAILSCALE_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+  fi
+fi
+export TAILSCALE_IP
+
+dc() {
+  docker compose --project-directory "$SCRIPT_DIR" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+}
+
+need_tailscale_ip() {
+  [[ -n $TAILSCALE_IP ]] || die "no Tailscale address: join the tailnet (sudo tailscale up) or set TAILSCALE_IP in .env"
+}
+
+gpu_processes() {
+  command -v nvidia-smi >/dev/null 2>&1 || { echo "nvidia-smi not found"; return 0; }
+  echo "GPU memory per process:"
+  local pid name mem cid cname found=0
+  while IFS=',' read -r pid name mem; do
+    pid="${pid// /}"
+    [[ -n $pid ]] || continue
+    found=1
+    name="${name# }"; mem="${mem// /}"
+    cid="$(grep -Eo 'docker[-/][0-9a-f]{64}' "/proc/$pid/cgroup" 2>/dev/null | head -n1 | grep -Eo '[0-9a-f]{64}' || true)"
+    cname="?"
+    if [[ -n $cid ]]; then
+      cname="$(docker inspect --format '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##' || true)"
+    fi
+    printf '  %-28s pid %-8s %-24s %s MiB
+' "${cname:-?}" "$pid" "${name##*/}" "$mem"
+  done < <(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null || true)
+  ((found)) || echo "  (no compute processes)"
+}
+
+case "$cmd" in
+  up)
+    need_tailscale_ip
+    dc up -d "$@"
+    echo "started. vLLM needs a few minutes to load the model; watch with: deploy/standin status"
+    ;;
+  down)
+    dc down "$@"
+    ;;
+  status)
+    dc ps -a
+    echo
+    echo "Health:"
+    for id in $(dc ps -aq); do
+      docker inspect --format '  {{printf "%-34s" .Name}} {{.State.Status}} / {{if .State.Health}}{{.State.Health.Status}}{{else}}no healthcheck{{end}}' "$id"
+    done
+    echo
+    gpu_processes
+    echo
+    nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader 2>/dev/null || true
+    ;;
+  logs)
+    dc logs -f --tail=200 "$@"
+    ;;
+  sync)
+    need_tailscale_ip
+    echo "POST http://$TAILSCALE_IP:8080/api/knowledge/sync (waits for the report)"
+    body="$(curl -fsS --max-time 900 -X POST "http://$TAILSCALE_IP:8080/api/knowledge/sync")" \
+      || die "sync request failed: is the orchestrator up? (deploy/standin status)"
+    if command -v python3 >/dev/null 2>&1; then
+      printf '%s' "$body" | python3 -m json.tool 2>/dev/null || printf '%s\n' "$body"
+    else
+      printf '%s\n' "$body"
+    fi
+    ;;
+  bench)
+    # Runs inside the orchestrator container: it joins the call over WebRTC like the Windows
+    # client, asks each question in a voice from the TTS service, and reports end-of-speech ->
+    # first bot audio (median and p90). The call is marked as a test: no delivery, no memory.
+    out="/app/data/bench/$(date -u +%Y%m%d-%H%M%S).json"
+    dc exec orchestrator python -m standin.bench --url http://127.0.0.1:8080       --tts-url http://tts:9002 --questions /app/config/bench_questions.txt --out "$out" "$@"
+    ;;
+  vram)
+    command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found"
+    nvidia-smi --query-gpu=name,memory.used,memory.free,memory.total --format=csv
+    echo
+    gpu_processes
+    ;;
+  update)
+    need_tailscale_ip
+    if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+      git -C "$ROOT" pull --ff-only
+    else
+      echo "not a git checkout: skipping git pull"
+    fi
+    dc pull --ignore-buildable
+    dc build --pull
+    dc up -d --remove-orphans
+    echo "updated. Check with: deploy/standin status"
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
