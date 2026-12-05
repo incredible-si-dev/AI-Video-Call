@@ -14,7 +14,7 @@ class StatusWindow:
     POLL_MS = 250
 
     def __init__(self, state: ClientState, actions: Any, on_close: Callable[[], None]) -> None:
-        """``actions`` has start_bot / stop_bot / toggle_mute / toggle_takeover / redisclose (thread-safe)."""
+        """``actions`` has start_bot / stop_bot / toggle_mute / toggle_takeover / redisclose / sync_pc_now (thread-safe)."""
         import tkinter as tk  # lazy
         from tkinter import ttk
 
@@ -29,6 +29,7 @@ class StatusWindow:
         frame.grid(sticky="nsew")
         self._vars: dict[str, Any] = {}
         rows = [
+            ("server", "Server"),
             ("connection", "Connection"),
             ("bot", "Bot"),
             ("muted", "Muted"),
@@ -37,6 +38,7 @@ class StatusWindow:
             ("median", "Latency median"),
             ("p90", "Latency p90"),
             ("stages", "Server stages"),
+            ("pc_sync", "PC folders"),
         ]
         for r, (key, label) in enumerate(rows):
             ttk.Label(frame, text=label + ":").grid(row=r, column=0, sticky="w", padx=(0, 10))
@@ -58,11 +60,14 @@ class StatusWindow:
             ("Re-disclose", actions.redisclose),
         ):
             ttk.Button(buttons, text=text, command=fn).pack(side="left", padx=3)
+        self._sync_button = ttk.Button(buttons, text="Sync PC folders", command=actions.sync_pc_now)
+        self._sync_button.pack(side="left", padx=3)
 
         self._refresh()
 
     def _refresh(self) -> None:
         s = self._state.snapshot()
+        self._vars["server"].set(s["server"] or "-")
         self._vars["connection"].set(s["connection"])
         bot = s["bot_state"] + ("" if s["bot_started"] else " (not started)")
         self._vars["bot"].set(bot)
@@ -75,6 +80,8 @@ class StatusWindow:
         if s["eos_to_audio_ms"] is not None:
             stages = (stages + "; " if stages else "") + f"eos-to-audio {s['eos_to_audio_ms']:.0f}"
         self._vars["stages"].set(stages or "-")
+        self._vars["pc_sync"].set("syncing..." if s["pc_syncing"] else s["pc_sync"])
+        self._sync_button.state(["disabled"] if s["pc_syncing"] else ["!disabled"])
         self._error.set(s["error"])
         self.root.after(self.POLL_MS, self._refresh)
 

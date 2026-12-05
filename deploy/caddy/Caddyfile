@@ -1,0 +1,61 @@
+# Caddy in front of the orchestrator: HTTPS on 443/tcp only (see docs/network.md).
+#
+# The compose service exports two variables before starting Caddy ({$VAR} is substituted when
+# the file is parsed):
+#   CADDY_SITE  STANDIN_DOMAIN if set, else STANDIN_PUBLIC_IP (IPv4)
+#   CADDY_TLS   "acme" with a domain, else "internal"; selects one of the snippets below
+#
+# Logging: there is deliberately no "log" directive, so Caddy writes no access log. Its error
+# logs redact the Authorization header by default (do not set the log_credentials option).
+# The token is only ever sent in that header (docs/protocol.md), never in a URL.
+
+{
+	# Only 443/tcp is published: no HTTP->HTTPS redirect listener is needed.
+	auto_https disable_redirects
+	# The container cannot add its CA to a trust store; the client trusts caddy-root.crt instead.
+	skip_install_trust
+	# Clients that connect to a bare IP send no SNI. Without this, Caddy would look up a
+	# certificate for the container's own bridge address and the handshake would fail.
+	default_sni {$CADDY_SITE}
+	servers {
+		# 443/udp (HTTP/3) is not published, so do not advertise it.
+		protocols h1 h2
+		timeouts {
+			read_header 30s
+			idle 5m
+			# read_body and write stay unlimited (Caddy's default): PC file uploads and the
+			# knowledge sync report can be large or slow.
+		}
+	}
+}
+
+# Domain: publicly trusted certificate from Let's Encrypt. The TLS-ALPN-01 challenge runs on
+# 443 itself; the HTTP-01 challenge would need port 80, which is closed, so it is disabled.
+(tls_acme) {
+	tls {
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+}
+
+# Bare IP: certificate from Caddy's internal CA (root in /data/caddy/pki/authorities/local/).
+(tls_internal) {
+	tls internal
+}
+
+https://{$CADDY_SITE}:443 {
+	import tls_{$CADDY_TLS}
+
+	reverse_proxy orchestrator:8080 {
+		# Stream responses straight through (no buffering).
+		flush_interval -1
+		# Keep WebSocket-style streams open for a while across a config reload.
+		stream_close_delay 5m
+		transport http {
+			dial_timeout 5s
+			# POST /api/knowledge/sync answers only when the sync is done, which can take minutes.
+			response_header_timeout 60m
+		}
+	}
+}

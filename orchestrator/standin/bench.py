@@ -28,6 +28,7 @@ import asyncio
 import fractions
 import json
 import logging
+import os
 import sys
 import time
 import wave
@@ -159,8 +160,9 @@ class _Mic(MediaStreamTrack):
 
 
 class _Participant:
-    def __init__(self, url: str):
+    def __init__(self, url: str, token: str = ""):
         self.url = url.rstrip("/")
+        self.token = token
         self.pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         self.mic = _Mic()
         self.messages: list[dict] = []
@@ -181,10 +183,13 @@ class _Participant:
         self.channel.on("message", self._on_message)
         self.pc.on("track", lambda track: self._tasks.append(asyncio.ensure_future(self._consume(track))))
         await self.pc.setLocalDescription(await self.pc.createOffer())
-        async with http.post(self.url + "/api/offer", json={
+        headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
+        async with http.post(self.url + "/api/offer", headers=headers, json={
                 "sdp": self.pc.localDescription.sdp, "type": self.pc.localDescription.type,
                 "client": "bench"}) as resp:
             if resp.status != 200:
+                if resp.status == 401:
+                    raise RuntimeError("offer refused: the API token is missing or wrong (STANDIN_API_TOKEN)")
                 raise RuntimeError(f"offer refused: HTTP {resp.status}: {(await resp.text())[:200]}")
             answer = await resp.json()
         await self.pc.setRemoteDescription(RTCSessionDescription(answer["sdp"], answer["type"]))
@@ -251,9 +256,13 @@ class _Participant:
 
 
 async def run_bench(url: str, questions: list[Question], *, target_ms: float = 4000.0,
-                    turn_timeout_s: float = 30.0, stop_call: bool = True) -> Report:
+                    turn_timeout_s: float = 30.0, stop_call: bool = True, token: str | None = None) -> Report:
+    """``token`` defaults to STANDIN_API_TOKEN from the environment (never a command-line
+    argument, which would be visible in the process list)."""
+    if token is None:
+        token = os.environ.get("STANDIN_API_TOKEN", "")
     report = Report(url=url, started=time.strftime("%Y-%m-%d %H:%M:%S"), turns=[], target_ms=target_ms)
-    peer = _Participant(url)
+    peer = _Participant(url, token)
     async with aiohttp.ClientSession() as http:
         try:
             await peer.connect(http)

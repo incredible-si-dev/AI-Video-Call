@@ -119,7 +119,7 @@ class GithubConfig:
 
 @dataclass
 class PcAgentConfig:
-    url: str = ""  # e.g. http://100.x.y.z:8765 (the Windows client over Tailscale)
+    url: str = ""  # pull mode only (private network); empty = the client pushes (docs/protocol.md section 3)
     timeout_s: float = 20.0
 
 
@@ -178,6 +178,8 @@ class Secrets:
     smtp_password: str = ""
     github_token: str = ""
     pc_agent_token: str = ""
+    api_token: str = ""  # STANDIN_API_TOKEN: required on every /api/* request
+    turn_password: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Secrets":
@@ -186,10 +188,54 @@ class Secrets:
             smtp_password=env.get("SMTP_PASSWORD", ""),
             github_token=env.get("GITHUB_TOKEN", ""),
             pc_agent_token=env.get("PC_AGENT_TOKEN", ""),
+            api_token=env.get("STANDIN_API_TOKEN", ""),
+            turn_password=env.get("TURN_PASSWORD", ""),
         )
 
     def __repr__(self) -> str:  # never print secret values
         return "Secrets(" + ", ".join(f"{f.name}={'set' if getattr(self, f.name) else 'empty'}" for f in fields(self)) + ")"
+
+
+@dataclass
+class NetworkSettings:
+    """Deployment networking, from the environment (.env), not bot.yaml.
+
+    The client reaches the server's public IP: HTTPS via Caddy, WebRTC media on a
+    fixed UDP range that Docker publishes 1:1. See docs/network.md."""
+
+    public_ip: str = ""  # STANDIN_PUBLIC_IP: advertised in place of the container's own address
+    port_min: int = 0  # WEBRTC_PORT_MIN / WEBRTC_PORT_MAX: 0 = any port (local development)
+    port_max: int = 0
+    turn_url: str = ""  # TURN_URL, e.g. "turn:203.0.113.7:3478" (optional, for later)
+    turn_username: str = ""
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> "NetworkSettings":
+        def port(key: str) -> int:
+            raw = env.get(key, "").strip()
+            if not raw:
+                return 0
+            if not raw.isdigit() or not 1024 <= int(raw) <= 65535:
+                raise ConfigError(f"{key} must be a port number between 1024 and 65535, got {raw!r}")
+            return int(raw)
+
+        out = cls(
+            public_ip=env.get("STANDIN_PUBLIC_IP", "").strip(),
+            port_min=port("WEBRTC_PORT_MIN"),
+            port_max=port("WEBRTC_PORT_MAX"),
+            turn_url=env.get("TURN_URL", "").strip(),
+            turn_username=env.get("TURN_USERNAME", "").strip(),
+        )
+        if bool(out.port_min) != bool(out.port_max) or out.port_min > out.port_max:
+            raise ConfigError("WEBRTC_PORT_MIN and WEBRTC_PORT_MAX must both be set, with MIN <= MAX")
+        if out.public_ip:
+            import ipaddress
+
+            try:
+                ipaddress.ip_address(out.public_ip)
+            except ValueError:
+                raise ConfigError(f"STANDIN_PUBLIC_IP must be an IP address, got {out.public_ip!r}") from None
+        return out
 
 
 @dataclass
@@ -207,6 +253,7 @@ class Config:
 
     # Not read from YAML.
     secrets: Secrets = field(default_factory=Secrets)
+    network: NetworkSettings = field(default_factory=NetworkSettings)
     config_dir: Path = field(default_factory=Path.cwd)
     base_dir: Path = field(default_factory=Path.cwd)
 
@@ -222,7 +269,7 @@ class Config:
         return p.read_text(encoding="utf-8") if p.is_file() else ""
 
 
-_INTERNAL = {"secrets", "config_dir", "base_dir"}
+_INTERNAL = {"secrets", "network", "config_dir", "base_dir"}
 
 
 def _build(cls: type, data: Any, where: str) -> Any:
@@ -302,6 +349,7 @@ def load_config(
         merged.update(os.environ)
         env = merged
     cfg.secrets = Secrets.from_env(env)
+    cfg.network = NetworkSettings.from_env(env)
     _validate(cfg)
     return cfg
 

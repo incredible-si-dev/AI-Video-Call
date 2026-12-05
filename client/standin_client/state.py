@@ -43,6 +43,9 @@ class ClientState:
         "muted": False,
         "takeover": False,
         "error": "",
+        "server": "",           # server host for display (never the token)
+        "pc_sync": "not run yet",
+        "pc_syncing": False,
         "stages": {},           # latest server `metrics` stage timings (ms)
         "eos_to_audio_ms": None,
         "metrics_turn": None,

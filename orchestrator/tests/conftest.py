@@ -101,3 +101,13 @@ async def harness(cfg):
     yield make
     for h in made:
         await h.session.stop()
+
+
+@pytest.fixture(autouse=True)
+def _loopback_ice_only(monkeypatch):
+    """WebRTC tests talk to themselves: gather ICE candidates on loopback only. On a
+    developer PC every adapter (VPN, Hyper-V, Wi-Fi) would otherwise get a socket,
+    which is slow and, with some VPN adapters, leaves Windows unable to close the loop."""
+    import aioice.ice
+
+    monkeypatch.setattr(aioice.ice, "get_host_addresses", lambda use_ipv4, use_ipv6: ["127.0.0.1"])

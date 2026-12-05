@@ -1,8 +1,7 @@
 # Copy to config.yaml (which is gitignored) and edit. Unknown keys are an error.
 
-server:
-  # The orchestrator on the GPU server, reached over Tailscale.
-  url: "http://100.64.0.10:8080"
+# The server address and the API token are NOT set here: put STANDIN_SERVER_URL and STANDIN_API_TOKEN
+# in client/.env (copy .env.example).
 
 audio:
   # Substring of the speaker/headset the call app plays to. The client records what that device plays
@@ -35,17 +34,14 @@ hotkeys:
   takeover: "<ctrl>+<alt>+t"
   redisclose: "<ctrl>+<alt>+d"
 
-file_agent:
-  # Read-only file server the orchestrator uses to index folders you allow.
-  enabled: false
-  # Set this to this PC's Tailscale IP (tailscale ip -4) so only the tailnet can reach it.
-  host: "127.0.0.1"
-  port: 8765
-  # Shared secret; must equal PC_AGENT_TOKEN on the orchestrator. May instead come from the
-  # PC_AGENT_TOKEN environment variable. The agent refuses to start with an empty token.
-  token: ""
+pc_sync:
+  # Push sync: the client uploads these folders to the server (which indexes them) at start-up, every
+  # interval_minutes, and when you press "Sync PC folders". Secret files (keys, .env, credentials, ...)
+  # and folders such as .git and node_modules are never sent.
+  enabled: true
+  interval_minutes: 30   # 0 = only the button
   max_file_mb: 2
-  # Only these folders are ever served. name must be unique; kind is code | docs | chat.
+  # name must be unique ([A-Za-z0-9._-]+); kind is code | docs | chat.
   roots: []
   #  - name: notes
   #    path: 'C:\Users\me\Documents\Notes'
@@ -56,3 +52,12 @@ file_agent:
   #  - name: telegram-export
   #    path: 'C:\Users\me\Downloads\Telegram Desktop\ChatExport'
   #    kind: chat
+
+file_agent:
+  # Optional PULL mode (off by default), for when a private network (Tailscale / WireGuard) is back: a
+  # read-only file server for the pc_sync.roots folders. It only binds to loopback or an explicitly
+  # configured private address (e.g. this PC's Tailscale IP); a public or wildcard address is refused.
+  # Its token is PC_AGENT_TOKEN in .env (must equal PC_AGENT_TOKEN on the server).
+  enabled: false
+  host: "127.0.0.1"
+  port: 8765

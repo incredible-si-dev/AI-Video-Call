@@ -4,7 +4,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from standin_client.config import FileAgentConfig, RootConfig
-from standin_client.fileagent import FileAgentError, build_app
+from standin_client.fileagent import FileAgent, FileAgentError, build_app
 
 TOKEN = "s3cret-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -172,3 +172,20 @@ def test_root_validation(tmp_path):
     ):
         with pytest.raises(FileAgentError):
             build_app(FileAgentConfig(token=TOKEN, roots=roots))
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "93.184.216.34", "8.8.8.8", "standin.example.com", "", "224.0.0.1"])
+def test_agent_refuses_public_or_wildcard_bind(tmp_path, host):
+    docs = make_tree(tmp_path)
+    cfg = cfg_for(docs)
+    cfg.host = host
+    with pytest.raises(FileAgentError):
+        FileAgent(cfg)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "192.168.1.20", "10.0.0.5", "172.16.3.4", "100.64.0.10"])
+def test_agent_accepts_loopback_and_private_bind(tmp_path, host):
+    docs = make_tree(tmp_path)
+    cfg = cfg_for(docs)
+    cfg.host = host
+    assert FileAgent(cfg).host == host

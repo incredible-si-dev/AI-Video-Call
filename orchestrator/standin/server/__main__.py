@@ -44,6 +44,13 @@ def setup_logging(cfg: Config, level: str = "INFO") -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def check_bind(cfg, host: str) -> None:
+    """Without an API token the server is a local development server only."""
+    if not cfg.secrets.api_token and host not in ("127.0.0.1", "localhost", "::1"):
+        raise SystemExit(f"refusing to listen on {host} without STANDIN_API_TOKEN in .env "
+                         "(deploy/setup.sh generates one); only 127.0.0.1 may run without it")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="AI stand-in orchestrator")
     parser.add_argument("--config", help="path to bot.yaml (built-in defaults if omitted)")
@@ -54,8 +61,10 @@ def main() -> None:
 
     cfg = load_config(args.config)
     setup_logging(cfg, args.log_level)
+    host = args.host or cfg.server.host
+    check_bind(cfg, host)
     app = create_app(Orchestrator(cfg))
-    web.run_app(app, host=args.host or cfg.server.host, port=args.port or cfg.server.port, access_log=None)
+    web.run_app(app, host=host, port=args.port or cfg.server.port, access_log=None)
 
 
 if __name__ == "__main__":

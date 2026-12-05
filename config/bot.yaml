@@ -55,7 +55,8 @@ knowledge:
   github:
     repos: []                     # e.g. ["owner/repo"]; needs GITHUB_TOKEN in .env
   pc_agent:
-    url: ""                       # e.g. "http://100.64.0.2:8765" (the Windows client over Tailscale)
+    url: ""                       # empty = the client PUSHES its folders (default). Set only for pull mode
+                                  # over a private network, e.g. "http://10.8.0.2:8765" (see docs/network.md)
   server_folders: []              # e.g. [{path: /srv/notes, kind: docs, name: notes}]
 
 postcall:
@@ -74,6 +75,9 @@ postcall:
     smtp_user: ""
 
 server:
-  host: "127.0.0.1"               # on the VPS set the Tailscale address; never 0.0.0.0
+  # Local runs: 127.0.0.1. On the GPU server compose overrides this (--host 0.0.0.0 inside the
+  # container); only Caddy (443/tcp) and the WebRTC UDP range are published. Networking settings
+  # (public IP, UDP range, API token, TURN) live in .env, see docs/network.md.
+  host: "127.0.0.1"
   port: 8080
   reconnect_grace_s: 60

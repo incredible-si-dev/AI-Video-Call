@@ -10,28 +10,43 @@ from standin_client.protocol import ClockSync, LatencyMeter
 
 def test_config_defaults():
     cfg = config_from_dict({})
-    assert cfg.server.url.startswith("http://")
     assert cfg.audio.output_device == "CABLE Input"
     assert cfg.video.fps == 25
     assert cfg.hotkeys.mute == "<ctrl>+<alt>+m"
     assert cfg.file_agent.port == 8765 and cfg.file_agent.host == "127.0.0.1"
     assert cfg.file_agent.max_file_mb == 2 and cfg.file_agent.enabled is False
+    assert cfg.pc_sync.enabled is True and cfg.pc_sync.interval_minutes == 30 and cfg.pc_sync.roots == []
 
 
 def test_config_loads_yaml(tmp_path):
     p = tmp_path / "c.yaml"
     p.write_text(
-        "server: {url: 'http://x:1'}\nfile_agent:\n  roots:\n    - {name: a, path: 'C:/x', kind: code}\n",
+        "pc_sync:\n  interval_minutes: 5\n  max_file_mb: 3\n  roots:\n    - {name: a, path: 'C:/x', kind: code}\n"
+        "file_agent: {enabled: true, port: 9000}\n",
         encoding="utf-8",
     )
     cfg = load_config(p)
-    assert cfg.server.url == "http://x:1"
-    assert cfg.file_agent.roots[0].kind == "code"
+    assert cfg.pc_sync.roots[0].kind == "code" and cfg.pc_sync.interval_minutes == 5
+    # the optional pull-mode agent serves the same folders with the same size limit
+    assert cfg.file_agent.roots[0].name == "a" and cfg.file_agent.max_file_mb == 3
+    assert cfg.file_agent.enabled and cfg.file_agent.port == 9000
+
+
+def test_old_server_section_gives_a_clear_error():
+    with pytest.raises(ConfigError, match=r"\.env"):
+        config_from_dict({"server": {"url": "http://100.64.0.10:8080"}})
+
+
+@pytest.mark.parametrize("key", ["roots", "max_file_mb", "token"])
+def test_moved_file_agent_keys_give_a_clear_error(key):
+    value = [] if key == "roots" else 1
+    with pytest.raises(ConfigError, match="no longer set here"):
+        config_from_dict({"file_agent": {key: value}})
 
 
 @pytest.mark.parametrize(
     "data",
-    [{"bogus": 1}, {"server": {"nope": 1}}, {"file_agent": {"roots": [{"name": "a", "extra": 1}]}},
+    [{"bogus": 1}, {"pc_sync": {"nope": 1}}, {"pc_sync": {"roots": [{"name": "a", "extra": 1}]}},
      {"video": {"fps": "fast"}}],
 )
 def test_config_rejects_bad_keys_and_types(data):

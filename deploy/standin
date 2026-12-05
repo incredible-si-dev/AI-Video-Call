@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Control script for the stand-in stack on the GPU VM.
 #
-#   deploy/standin up | down | status | logs [service] | sync | vram | update
+#   deploy/standin up | down | status | logs [service] | sync | vram | bench | token | update
 #
 # Wraps docker compose with the right project directory and the repo-root .env.
 # Set COMPOSE_PROFILES (or put it in .env) to enable optional services:
 #   COMPOSE_PROFILES=avatar    the MuseTalk avatar service (milestone M3)
-#   COMPOSE_PROFILES=debug     also publish vLLM :8000 on the Tailscale address
+#   COMPOSE_PROFILES=debug     also publish vLLM :8000 on 127.0.0.1 (reach it with ssh -L)
+#
+# The API token is never put on a command line (visible in ps): commands that call the API
+# run inside the orchestrator container, where it is an environment variable.
 
 set -euo pipefail
 
@@ -29,6 +32,7 @@ Usage: deploy/standin <command> [args]
   vram           GPU memory summary
   bench [args]   Latency benchmark: a test call that asks config/bench_questions.txt
                  (not during a real call; report saved under DATA_DIR/bench)
+  token          Print the API token (STANDIN_API_TOKEN) for the Windows client's .env
   update         git pull, pull images, rebuild, restart
 EOF
 }
@@ -48,21 +52,14 @@ case "$cmd" in -h | --help | help) usage; exit 0 ;; esac
 
 [[ -f $ENV_FILE ]] || die "$ENV_FILE not found: run sudo deploy/setup.sh first"
 
-# The orchestrator is published on the Tailscale address only. Use .env, else ask Tailscale.
-if [[ -z ${TAILSCALE_IP:-} ]]; then
-  TAILSCALE_IP="$(env_get TAILSCALE_IP)"
-  if [[ -z $TAILSCALE_IP ]] && command -v tailscale >/dev/null 2>&1; then
-    TAILSCALE_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
-  fi
-fi
-export TAILSCALE_IP
-
 dc() {
   docker compose --project-directory "$SCRIPT_DIR" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
 }
 
-need_tailscale_ip() {
-  [[ -n $TAILSCALE_IP ]] || die "no Tailscale address: join the tailnet (sudo tailscale up) or set TAILSCALE_IP in .env"
+# The values the stack cannot run without (their contents are never printed).
+need_public_config() {
+  [[ -n $(env_get STANDIN_API_TOKEN) ]] || die "STANDIN_API_TOKEN is empty in $ENV_FILE: run sudo deploy/setup.sh (it generates one)"
+  [[ -n $(env_get STANDIN_PUBLIC_IP) ]] || die "STANDIN_PUBLIC_IP is empty in $ENV_FILE: run sudo deploy/setup.sh or set the server's public IPv4"
 }
 
 gpu_processes() {
@@ -87,9 +84,13 @@ gpu_processes() {
 
 case "$cmd" in
   up)
-    need_tailscale_ip
+    need_public_config
     dc up -d "$@"
     echo "started. vLLM needs a few minutes to load the model; watch with: deploy/standin status"
+    data_dir="$(env_get DATA_DIR)"
+    if [[ -z $(env_get STANDIN_DOMAIN) && ! -s ${data_dir:-/data/standin}/caddy-root.crt ]]; then
+      echo "no STANDIN_DOMAIN: Caddy uses its internal CA. Export its root for the client with: sudo deploy/setup.sh --skip-models"
+    fi
     ;;
   down)
     dc down "$@"
@@ -110,15 +111,34 @@ case "$cmd" in
     dc logs -f --tail=200 "$@"
     ;;
   sync)
-    need_tailscale_ip
-    echo "POST http://$TAILSCALE_IP:8080/api/knowledge/sync (waits for the report)"
-    body="$(curl -fsS --max-time 900 -X POST "http://$TAILSCALE_IP:8080/api/knowledge/sync")" \
-      || die "sync request failed: is the orchestrator up? (deploy/standin status)"
-    if command -v python3 >/dev/null 2>&1; then
-      printf '%s' "$body" | python3 -m json.tool 2>/dev/null || printf '%s\n' "$body"
-    else
-      printf '%s\n' "$body"
-    fi
+    # Runs inside the orchestrator container (python:3.11-slim has no curl). The token comes from
+    # the container's environment (env_file .env), so it never appears in ps or in the output.
+    echo "POST /api/knowledge/sync inside the orchestrator container (waits for the report)"
+    dc exec -T orchestrator python - <<'PY' || die "sync request failed: is the orchestrator up? (deploy/standin status)"
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+req = urllib.request.Request(
+    "http://127.0.0.1:8080/api/knowledge/sync",
+    data=b"",
+    method="POST",
+    headers={"Authorization": "Bearer " + os.environ.get("STANDIN_API_TOKEN", "")},
+)
+try:
+    with urllib.request.urlopen(req, timeout=3600) as r:
+        body = r.read().decode("utf-8", "replace")
+except urllib.error.HTTPError as exc:
+    sys.exit(f"HTTP {exc.code} {exc.reason}")
+except OSError as exc:
+    sys.exit(f"request failed: {exc}")
+try:
+    print(json.dumps(json.loads(body), indent=2))
+except ValueError:
+    print(body)
+PY
     ;;
   bench)
     # Runs inside the orchestrator container: it joins the call over WebRTC like the Windows
@@ -133,8 +153,21 @@ case "$cmd" in
     echo
     gpu_processes
     ;;
+  token)
+    # Explicit request only. stdout carries just the token, so it can be piped; the warning
+    # goes to stderr.
+    token="$(env_get STANDIN_API_TOKEN)"
+    [[ -n $token ]] || die "STANDIN_API_TOKEN is empty in $ENV_FILE: run sudo deploy/setup.sh"
+    {
+      echo "WARNING: this is the API token, a secret. Anyone with it (and the server address) can"
+      echo "drive the bot and push files into its knowledge base. Paste it only into the Windows"
+      echo "client's .env (STANDIN_API_TOKEN=...); do not put it in chat, tickets or screenshots."
+      echo "To rotate: blank it in .env, run sudo deploy/setup.sh, deploy/standin up, update the client."
+    } >&2
+    printf '%s\n' "$token"
+    ;;
   update)
-    need_tailscale_ip
+    need_public_config
     if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
       git -C "$ROOT" pull --ff-only
     else

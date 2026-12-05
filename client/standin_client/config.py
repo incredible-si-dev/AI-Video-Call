@@ -13,11 +13,6 @@ class ConfigError(ValueError):
 
 
 @dataclass
-class ServerConfig:
-    url: str = "http://127.0.0.1:8080"
-
-
-@dataclass
 class AudioConfig:
     capture_device: str = ""            # substring of the speaker to loop back; "" = default output
     output_device: str = "CABLE Input"  # where the bot's voice is played (VB-Cable)
@@ -53,7 +48,21 @@ class RootConfig:
 
 
 @dataclass
+class PcSyncConfig:
+    """Push sync of the PC folders to the server (docs/protocol.md section 3)."""
+
+    enabled: bool = True
+    interval_minutes: int = 30   # 0 = only when the "Sync PC folders" button is pressed
+    max_file_mb: float = 2
+    roots: list[RootConfig] = field(default_factory=list)
+
+
+@dataclass
 class FileAgentConfig:
+    """Optional read-only pull mode. In the YAML only enabled/host/port are accepted; the folders and the
+    size limit are those of ``pc_sync`` (copied in by ``config_from_dict``) and the token is the
+    ``PC_AGENT_TOKEN`` setting. The extra fields exist so the agent can be built from this one object."""
+
     enabled: bool = False
     host: str = "127.0.0.1"
     port: int = 8765
@@ -62,22 +71,25 @@ class FileAgentConfig:
     roots: list[RootConfig] = field(default_factory=list)
 
 
+_FILE_AGENT_YAML_KEYS = ("enabled", "host", "port")
+
+
 @dataclass
 class ClientConfig:
-    server: ServerConfig = field(default_factory=ServerConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
     video: VideoConfig = field(default_factory=VideoConfig)
     takeover: TakeoverConfig = field(default_factory=TakeoverConfig)
     hotkeys: HotkeysConfig = field(default_factory=HotkeysConfig)
+    pc_sync: PcSyncConfig = field(default_factory=PcSyncConfig)
     file_agent: FileAgentConfig = field(default_factory=FileAgentConfig)
 
 
 _SECTIONS = {
-    "server": ServerConfig,
     "audio": AudioConfig,
     "video": VideoConfig,
     "takeover": TakeoverConfig,
     "hotkeys": HotkeysConfig,
+    "pc_sync": PcSyncConfig,
     "file_agent": FileAgentConfig,
 }
 
@@ -105,6 +117,14 @@ def _build(cls: type, data: Any, where: str) -> Any:
     if not isinstance(data, dict):
         raise ConfigError(f"{where}: expected a mapping")
     known = {f.name for f in fields(cls)}
+    if cls is FileAgentConfig:
+        moved = sorted(set(data) & {"roots", "max_file_mb", "token"})
+        if moved:
+            raise ConfigError(
+                f"{where}.{moved[0]} is no longer set here: the folders and size limit are under pc_sync, "
+                "and the agent token is PC_AGENT_TOKEN in .env"
+            )
+        known = set(_FILE_AGENT_YAML_KEYS)
     unknown = sorted(set(data) - known)
     if unknown:
         raise ConfigError(f"unknown key(s) in {where}: {', '.join(map(str, unknown))}")
@@ -113,7 +133,9 @@ def _build(cls: type, data: Any, where: str) -> Any:
         if f.name not in data:
             continue
         value = data[f.name]
-        if cls is FileAgentConfig and f.name == "roots":
+        if f.name not in known:
+            continue
+        if cls in (FileAgentConfig, PcSyncConfig) and f.name == "roots":
             if value is None:
                 value = []
             if not isinstance(value, list):
@@ -130,6 +152,12 @@ def config_from_dict(data: Any) -> ClientConfig:
         data = {}
     if not isinstance(data, dict):
         raise ConfigError("top level of the config must be a mapping")
+    if "server" in data:
+        raise ConfigError(
+            "'server' is no longer a config section: the server address and the API token now come from "
+            "the .env file (STANDIN_SERVER_URL, STANDIN_API_TOKEN). Remove server.url from the config "
+            "and copy .env.example to .env"
+        )
     unknown = sorted(set(data) - set(_SECTIONS))
     if unknown:
         raise ConfigError(f"unknown key(s) at top level: {', '.join(map(str, unknown))}")
@@ -137,6 +165,8 @@ def config_from_dict(data: Any) -> ClientConfig:
     for name, cls in _SECTIONS.items():
         if name in data:
             setattr(cfg, name, _build(cls, data[name], name))
+    cfg.file_agent.roots = list(cfg.pc_sync.roots)
+    cfg.file_agent.max_file_mb = cfg.pc_sync.max_file_mb
     return cfg
 
 

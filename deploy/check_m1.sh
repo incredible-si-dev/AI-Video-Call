@@ -32,12 +32,16 @@ env_get() {
   printf '%s' "$val"
 }
 
-# docker compose only needs these to parse the file.
-TAILSCALE_IP="${TAILSCALE_IP:-$(env_get TAILSCALE_IP)}"
-if [[ -z $TAILSCALE_IP ]] && command -v tailscale >/dev/null 2>&1; then
-  TAILSCALE_IP="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
-fi
-export TAILSCALE_IP="${TAILSCALE_IP:-127.0.0.1}"
+PUBLIC_IP="$(env_get STANDIN_PUBLIC_IP)"
+DOMAIN="$(env_get STANDIN_DOMAIN)"
+DATA_DIR="$(env_get DATA_DIR)"; DATA_DIR="${DATA_DIR:-/data/standin}"
+WEBRTC_MIN="$(env_get WEBRTC_PORT_MIN)"; WEBRTC_MIN="${WEBRTC_MIN:-50000}"
+WEBRTC_MAX="$(env_get WEBRTC_PORT_MAX)"; WEBRTC_MAX="${WEBRTC_MAX:-50100}"
+
+# as_root CMD...: run directly as root, else through non-interactive sudo (fails quietly).
+as_root() {
+  if ((EUID == 0)); then "$@"; else sudo -n "$@" 2>/dev/null; fi
+}
 
 dc() {
   docker compose --project-directory "$SCRIPT_DIR" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
@@ -57,7 +61,7 @@ declare -A IP
 for svc in vllm searxng stt tts embed orchestrator avatar; do
   IP[$svc]="$(svc_ip "$svc")"
 done
-for svc in vllm searxng stt tts embed orchestrator; do
+for svc in vllm searxng stt tts embed orchestrator caddy; do
   cid="$(dc ps -q "$svc" 2>/dev/null | head -n1)"
   if [[ -z $cid ]]; then
     bad "$svc: container not running (deploy/standin up)"
@@ -233,19 +237,150 @@ else
   bad "nvidia-smi not found"
 fi
 
-# ------------------------------------------------------------------ exposure
-section "Exposure"
-public="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E '(0\.0\.0\.0|\[::\]|:::)[0-9]*:[0-9]+->' || true)"
-if [[ -z $public ]]; then
-  ok "no container publishes a port on all interfaces"
+# ------------------------------------------------------------------ HTTPS front + token
+section "HTTPS (Caddy on 443) and API token"
+TOKEN_HDR=""
+# shellcheck disable=SC2329  # invoked by the EXIT trap
+cleanup() { if [[ -n $TOKEN_HDR ]]; then rm -f -- "$TOKEN_HDR"; fi; }
+trap cleanup EXIT
+if [[ -z $PUBLIC_IP && -z $DOMAIN ]]; then
+  bad "STANDIN_PUBLIC_IP and STANDIN_DOMAIN are both empty in .env (run sudo deploy/setup.sh)"
 else
-  bad "containers published on all interfaces: $(echo "$public" | awk '{print $1}' | tr '\n' ' ')"
+  host="${DOMAIN:-$PUBLIC_IP}"
+  # Connect to this host's own 443 but keep the real name/IP in the URL, so the certificate is
+  # checked against it (a cloud's 1:1 NAT often does not hairpin to the public IP).
+  tls_args=(--connect-to "$host:443:127.0.0.1:443")
+  if [[ -n $DOMAIN ]]; then
+    note "certificate: publicly trusted, for $DOMAIN"
+  elif [[ -s $DATA_DIR/caddy-root.crt ]]; then
+    tls_args+=(--cacert "$DATA_DIR/caddy-root.crt")
+    note "certificate: Caddy internal CA ($DATA_DIR/caddy-root.crt), for $PUBLIC_IP"
+  else
+    tls_args+=(-k)
+    bad "$DATA_DIR/caddy-root.crt missing (sudo deploy/setup.sh --skip-models copies it); TLS checked with -k"
+  fi
+  base="https://$host"
+  # check_status NAME EXPECTED URL [curl args...]
+  check_status() {
+    local name=$1 want=$2 url=$3 code
+    shift 3
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "${tls_args[@]}" "$@" "$url" || true)"
+    if [[ $code == "$want" ]]; then ok "$name -> $code"; else bad "$name -> HTTP ${code:-none} (expected $want)"; fi
+  }
+  check_status "GET /healthz without token" 200 "$base/healthz"
+  check_status "GET /api/status without token" 401 "$base/api/status"
+  check_status "GET /api/status with a wrong token" 401 "$base/api/status" -H "Authorization: Bearer wrong-token-for-check_m1"
+  token="$(env_get STANDIN_API_TOKEN)"
+  if [[ -z $token ]]; then
+    bad "STANDIN_API_TOKEN is empty in .env"
+  else
+    # The real token goes through a private header file, never on curl's command line (ps).
+    TOKEN_HDR="$(mktemp)"
+    chmod 600 "$TOKEN_HDR"
+    printf 'Authorization: Bearer %s\n' "$token" >"$TOKEN_HDR"
+    check_status "GET /api/status with the token" 200 "$base/api/status" -H "@$TOKEN_HDR"
+    if ((${#token} >= 32)); then ok "token length ${#token}"; else bad "token is only ${#token} characters (32+ expected)"; fi
+  fi
+  unset token
 fi
-if [[ $TAILSCALE_IP != 127.0.0.1 ]]; then
-  published="$(docker ps --format '{{.Ports}}' | grep -c "${TAILSCALE_IP}:8080->" || true)"
-  if ((published > 0)); then ok "orchestrator published on $TAILSCALE_IP:8080"; else note "orchestrator not published on $TAILSCALE_IP:8080 (not started?)"; fi
+
+# ------------------------------------------------------------------ exposure
+section "Exposure (allowed publicly: 22/tcp, 443/tcp, ${WEBRTC_MIN}-${WEBRTC_MAX}/udp)"
+# (a) Docker-published ports. These bypass ufw, so they are what the internet really sees.
+while IFS= read -r line; do
+  case "$line" in
+    PASS\ *) ok "${line#PASS }" ;;
+    FAIL\ *) bad "${line#FAIL }" ;;
+    *) note "$line" ;;
+  esac
+done < <(docker ps --format '{{.Names}}	{{.Ports}}' 2>/dev/null | python3 -c '
+import re, sys
+lo, hi = int(sys.argv[1]), int(sys.argv[2])
+bad = []
+for row in sys.stdin:
+    name, _, ports = row.rstrip("\n").partition("\t")
+    for p in filter(None, (x.strip() for x in ports.split(","))):
+        m = re.match(r"^(.*):(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(tcp|udp)$", p)
+        if not m:
+            continue  # exposed but not published, e.g. "8080/tcp"
+        host, a, b, proto = m.group(1), int(m.group(2)), int(m.group(3) or m.group(2)), m.group(4)
+        if host.startswith("127.") or host in ("[::1]", "::1"):
+            continue
+        allowed = (proto == "tcp" and a == b == 443) or (proto == "udp" and lo <= a <= b <= hi)
+        if not allowed:
+            bad.append(f"{name} {p}")
+if bad:
+    print("FAIL published beyond the allowed set: " + "; ".join(bad))
+else:
+    print("PASS docker publishes only 443/tcp and the WebRTC UDP range publicly")
+' "$WEBRTC_MIN" "$WEBRTC_MAX")
+
+# (b) Host listeners on non-loopback, non-Docker-bridge addresses.
+if command -v ss >/dev/null 2>&1; then
+  bridge_ips="$(ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(docker0|br-)/ { sub(/\/.*/, "", $4); print $4 }' | tr '\n' ' ')"
+  while IFS= read -r line; do
+    case "$line" in
+      PASS\ *) ok "${line#PASS }" ;;
+      FAIL\ *) bad "${line#FAIL }" ;;
+      *) note "$line" ;;
+    esac
+  done < <({ as_root ss -Hlntup || ss -Hlntu; } 2>/dev/null | python3 -c '
+import re, sys
+lo, hi, bridges = int(sys.argv[1]), int(sys.argv[2]), set(sys.argv[3].split())
+extra = []
+for row in sys.stdin:
+    f = row.split()
+    if len(f) < 5:
+        continue
+    proto, local = f[0], f[4]
+    addr, _, port = local.rpartition(":")
+    addr = addr.strip("[]").split("%")[0]
+    if not port.isdigit():
+        continue
+    port = int(port)
+    if addr.startswith("127.") or addr == "::1" or addr in bridges:
+        continue
+    if proto == "tcp" and port in (22, 443):
+        continue
+    if proto == "udp" and lo <= port <= hi:
+        continue
+    if proto == "udp" and port == 68:
+        continue  # DHCP client
+    proc = re.search(r"users:\(\(\"([^\"]+)\"", row)
+    extra.append(f"{proto} {local}" + (f" ({proc.group(1)})" if proc else ""))
+if extra:
+    print("FAIL listening on a public interface: " + "; ".join(sorted(set(extra)))
+          + " (ufw drops these, but stop them or confirm the provider firewall blocks them)")
+else:
+    print("PASS host listens publicly only on 22/tcp, 443/tcp and the WebRTC UDP range")
+' "$WEBRTC_MIN" "$WEBRTC_MAX" "$bridge_ips")
 else
-  note "no Tailscale address found; skipped the published-address check"
+  note "ss not found: skipped the listener check"
+fi
+
+# (c) Host firewall.
+ufw_status="$(as_root ufw status 2>/dev/null | head -n1 || true)"
+case "$ufw_status" in
+  "Status: active") ok "ufw is active" ;;
+  "") note "ufw status unreadable (run as root)" ;;
+  *) bad "ufw: $ufw_status (sudo deploy/setup.sh enables it)" ;;
+esac
+
+# ------------------------------------------------------------------ SSH
+section "SSH"
+sshd_cfg="$(as_root "$(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)" -T 2>/dev/null || true)"
+if [[ -z $sshd_cfg ]]; then
+  note "could not read sshd -T (run as root)"
+else
+  for opt in passwordauthentication kbdinteractiveauthentication; do
+    val="$(awk -v o="$opt" '$1 == o { print $2 }' <<<"$sshd_cfg")"
+    if [[ $val == no ]]; then ok "sshd $opt no"; else bad "sshd $opt ${val:-?} (setup.sh turns it off once an SSH key is installed)"; fi
+  done
+  val="$(awk '$1 == "permitrootlogin" { print $2 }' <<<"$sshd_cfg")"
+  case "$val" in
+    no | prohibit-password | without-password | forced-commands-only) ok "sshd permitrootlogin $val" ;;
+    *) bad "sshd permitrootlogin ${val:-?} (expected prohibit-password)" ;;
+  esac
 fi
 
 # ------------------------------------------------------------------ secrets hygiene

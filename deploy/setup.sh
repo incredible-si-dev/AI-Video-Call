@@ -4,7 +4,8 @@
 #   sudo ./deploy/setup.sh [--models-only | --skip-models] [--with-avatar] [--dry-run] [--start]
 #
 # Idempotent: every step checks first and acts only when needed. Re-runs are fast.
-# Log: ${DATA_DIR}/logs/setup.log. Secrets are never printed.
+# Log: ${DATA_DIR}/logs/setup.log. Secrets are never printed or logged, and never passed on a
+# command line (they would show in ps).
 
 set -Eeuo pipefail
 
@@ -29,12 +30,13 @@ usage() {
 Usage: sudo ./deploy/setup.sh [options]
 
 Prepares a fresh GPU VM for the stand-in stack: apt packages, Docker + compose plugin,
-NVIDIA Container Toolkit, Tailscale, .env, directories, model downloads, image pull/build.
+NVIDIA Container Toolkit, firewall (ufw), key-only SSH, .env (API token, public IP),
+directories, model downloads, image pull/build, Caddy's root CA for the client.
 Safe to run again; each step is skipped when already done.
 
 Options:
   --models-only   Only apt prerequisites for the downloader, directories, .env and the
-                  model downloads. No Docker, NVIDIA toolkit, Tailscale or images.
+                  model downloads. No Docker, NVIDIA toolkit, firewall, SSH or images.
   --skip-models   Everything except the model downloads.
   --with-avatar   Also download the MuseTalk 1.5 weights and build the avatar image
                   (the avatar service arrives with milestone M3).
@@ -43,7 +45,7 @@ Options:
   -h, --help      Show this help.
 
 Configuration comes from .env (created from .env.example if missing): MODELS_DIR,
-DATA_DIR, TAILSCALE_AUTHKEY, TAILSCALE_HOSTNAME, HF_TOKEN, ...
+DATA_DIR, STANDIN_PUBLIC_IP, STANDIN_DOMAIN, WEBRTC_PORT_MIN/MAX, HF_TOKEN, ...
 EOF
 }
 
@@ -97,17 +99,47 @@ env_get() {
   printf '%s' "$def"
 }
 
-# ensure_env_key KEY VALUE: set KEY only when it is missing or empty in .env (value is not logged).
+# ensure_env_key KEY VALUE: set KEY only when it is missing or empty in .env. Returns 1 when
+# it already has a value. The value is not logged and reaches awk through its environment,
+# not its command line, so it never shows in ps.
 ensure_env_key() {
-  local key=$1 value=$2
-  if grep -qE "^${key}=." "$ENV_FILE"; then
-    return 1
-  elif grep -qE "^${key}=" "$ENV_FILE"; then
-    sed -i "s|^${key}=.*|${key}=${value}|" "$ENV_FILE"
-  else
-    printf '%s=%s\n' "$key" "$value" >>"$ENV_FILE"
-  fi
+  local key=$1 tmp
+  grep -qE "^${key}=." "$ENV_FILE" && return 1
+  tmp="$(mktemp "$ENV_FILE.XXXXXX")"
+  chmod 600 "$tmp"
+  ENV_KEY="$key" ENV_VALUE="$2" awk '
+    BEGIN { k = ENVIRON["ENV_KEY"]; v = ENVIRON["ENV_VALUE"]; done = 0 }
+    !done && index($0, k "=") == 1 { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$ENV_FILE" >"$tmp"
+  mv -f "$tmp" "$ENV_FILE"
 }
+
+# valid_ipv4 STRING: dotted quad with every octet 0-255.
+valid_ipv4() {
+  local IFS=. o
+  local -a parts
+  [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  read -ra parts <<<"$1"
+  for o in "${parts[@]}"; do ((10#$o <= 255)) || return 1; done
+}
+
+# detect_public_ip: the address the internet sees, from HTTPS echo services. On clouds with
+# 1:1 NAT (Lambda, AWS, GCP, ...) the interface address is private, so it cannot be read locally.
+detect_public_ip() {
+  local url ip
+  for url in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+    ip="$(curl -4 -fsS --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if valid_ipv4 "$ip"; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+sshd_bin() { command -v sshd 2>/dev/null || echo /usr/sbin/sshd; }
 
 dc() {
   docker compose --project-directory "$SCRIPT_DIR" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
@@ -142,7 +174,6 @@ trap 'on_error $LINENO' ERR
 # ---------------------------------------------------------------- configuration + logging
 MODELS_DIR="$(env_get MODELS_DIR /data/models)"
 DATA_DIR="$(env_get DATA_DIR /data/standin)"
-TS_HOSTNAME="$(env_get TAILSCALE_HOSTNAME standin-gpu)"
 
 if ((EUID != 0)) && ((!DRY_RUN)); then
   die "run as root: sudo ./deploy/setup.sh"
@@ -350,80 +381,161 @@ step_nvidia_toolkit() {
     || die "Docker does not list the nvidia runtime after configuring it; check /etc/docker/daemon.json"
 }
 
-link_tailscale_state() {
-  local dir=$1 cur=/var/lib/tailscale
-  [[ -L $cur && $(readlink -f "$cur") == "$(readlink -f "$dir")" ]] && return 0
-  log "keeping Tailscale state in $dir"
-  systemctl stop tailscaled 2>/dev/null || true
-  mkdir -p "$dir"
-  chmod 700 "$dir"
-  if [[ -d $cur && ! -L $cur ]]; then
-    if [[ -z $(ls -A "$dir") ]]; then
-      cp -a "$cur"/. "$dir"/
-    fi
-    mv "$cur" "$cur.standin-old"
+# webrtc_range: "MIN MAX" from .env (defaults 50000 50100), validated.
+webrtc_range() {
+  local min max
+  min="$(env_get WEBRTC_PORT_MIN 50000)"
+  max="$(env_get WEBRTC_PORT_MAX 50100)"
+  if ! [[ $min =~ ^[0-9]+$ && $max =~ ^[0-9]+$ ]] || ! ((1024 < min && min <= max && max <= 65535)); then
+    die "WEBRTC_PORT_MIN/WEBRTC_PORT_MAX in .env must be ports with 1024 < MIN <= MAX <= 65535 (got '$min'-'$max')"
   fi
-  rm -f "$cur"
-  ln -s "$dir" "$cur"
+  printf '%s %s' "$min" "$max"
 }
 
-ts_backend_state() {
-  tailscale status --json 2>/dev/null \
-    | python3 -c 'import sys, json; print(json.load(sys.stdin).get("BackendState", ""))' 2>/dev/null || true
-}
+# Host firewall. Note that Docker publishes container ports through its own NAT rules, which
+# packets hit before ufw's INPUT rules: ufw does NOT filter published ports. The compose file
+# therefore publishes only 443/tcp and the WebRTC range, check_m1.sh verifies that, and the
+# provider's firewall (Lambda's dashboard firewall) must allow the same three entries only.
+step_firewall() {
+  local min max range before after p
+  range="$(webrtc_range)"
+  read -r min max <<<"$range"
+  # Never lock out the current session: also allow whatever port sshd really listens on.
+  local -a ssh_ports=(22)
+  if [[ -x $(sshd_bin) ]]; then
+    while read -r p; do
+      [[ $p =~ ^[0-9]+$ && $p != 22 ]] && ssh_ports+=("$p")
+    done < <("$(sshd_bin)" -T 2>/dev/null | awk '$1 == "port" { print $2 }')
+  fi
+  local -a rules=()
+  for p in "${ssh_ports[@]}"; do rules+=("$p/tcp"); done
+  rules+=("443/tcp" "${min}:${max}/udp")
 
-step_tailscale() {
-  local state_dir key state ip keyfile
-  state_dir="$(env_get TAILSCALE_STATE_DIR "")"
   if ((DRY_RUN)); then
-    if have tailscale; then
-      state="$(ts_backend_state)"
-      log "[dry-run] tailscale installed, state: ${state:-unknown}"
-      [[ $state == Running ]] && STATUS="skipped (up)" || STATUS="would join tailnet"
+    if have ufw; then
+      log "[dry-run] ufw now: $(ufw status 2>/dev/null | head -n1 || echo 'status unreadable (not root)')"
     else
-      log "[dry-run] would install Tailscale and join the tailnet"
-      STATUS="would install"
+      log "[dry-run] would install ufw"
     fi
+    log "[dry-run] would set: default deny incoming, allow outgoing; allow ${rules[*]}; enable (non-interactive)"
+    STATUS="would configure ufw"
     return
   fi
-  [[ -n $state_dir ]] && link_tailscale_state "$state_dir"
-  if ! have tailscale; then
-    log "installing Tailscale (official install script)"
-    curl -fsSL https://tailscale.com/install.sh | sh
+  have ufw || apt_install ufw
+  before="$(ufw status verbose 2>/dev/null || true)"
+  # SSH first, so enabling can never cut the session that is running this script.
+  for p in "${rules[@]}"; do ufw allow "$p" >/dev/null; done
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  if ! ufw status | grep -q '^Status: active'; then
+    ufw --force enable >/dev/null
   fi
-  systemctl enable --now tailscaled >/dev/null 2>&1 || true
-  # tailscaled needs a moment before the CLI can talk to it
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    tailscale status >/dev/null 2>&1 && break
-    [[ -n $(ts_backend_state) ]] && break
-    sleep 1
+  after="$(ufw status verbose)"
+  log "ufw: $(printf '%s\n' "$after" | head -n1); allowed in: ${rules[*]}"
+  # Rules this script did not ask for (an old WebRTC range, say) are left alone but reported.
+  local extra
+  extra="$(printf '%s\n' "$after" | awk '/ALLOW IN/ { print $1 }' | sort -u \
+    | grep -vxF -f <(printf '%s\n' "${rules[@]}") || true)"
+  [[ -n $extra ]] && warn "ufw also allows: $(echo "$extra" | tr '\n' ' ')(not set by this script; remove with: ufw delete allow <rule>)"
+  if [[ $before == "$after" ]]; then STATUS="skipped (already configured)"; else STATUS="done (active)"; fi
+}
+
+# Key-only SSH, only when a key is installed for root or the sudo user (never lock the owner out).
+# The drop-in is named 00-... because sshd keeps the FIRST value it reads, and cloud images often
+# ship /etc/ssh/sshd_config.d/50-cloud-init.conf with "PasswordAuthentication yes".
+SSHD_DROPIN=/etc/ssh/sshd_config.d/00-standin.conf
+SSHD_DROPIN_CONTENT='# Written by deploy/setup.sh: key-only SSH. Delete this file and reload ssh to undo.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password'
+
+step_ssh_keys_only() {
+  local sshd u home f eff
+  local -a with_keys=()
+  sshd="$(sshd_bin)"
+  if [[ ! -x $sshd ]]; then
+    STATUS="skipped (sshd not found)"
+    return
+  fi
+  for u in root ${SUDO_USER:+"$SUDO_USER"}; do
+    home="$(getent passwd "$u" | cut -d: -f6)"
+    f="$home/.ssh/authorized_keys"
+    # A line that looks like a public key. Comments and forced-command keys (cloud images put
+    # 'command="echo Please login as ubuntu"' keys on root) do not count.
+    if [[ -n $home ]] && grep -vE '^[[:space:]]*#|command="' "$f" 2>/dev/null \
+      | grep -qE '(^|[[:space:]])(ssh-|ecdsa-|sk-)[A-Za-z0-9@.-]+[[:space:]]+AAAA'; then
+      with_keys+=("$u")
+    fi
   done
-  state="$(ts_backend_state)"
-  if [[ $state == Running ]]; then
-    ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
-    STATUS="skipped (up, ${ip:-no ipv4})"
+  if ((${#with_keys[@]} == 0)); then
+    warn "!!! No SSH public key found in ~/.ssh/authorized_keys of root${SUDO_USER:+ or $SUDO_USER}."
+    warn "!!! Password login is left ON so you are not locked out. Add your key (ssh-copy-id), then re-run setup."
+    STATUS="SKIPPED (no authorized_keys)"
     return
   fi
-  key="$(env_get TAILSCALE_AUTHKEY "")"
-  if [[ -n $key ]]; then
-    log "joining the tailnet as $TS_HOSTNAME with TAILSCALE_AUTHKEY from .env"
-    keyfile="$(mktemp)"
-    chmod 600 "$keyfile"
-    printf '%s' "$key" >"$keyfile"
-    # The key goes through a file so it never appears in the process list or the log.
-    if ! timeout 90 tailscale up --auth-key="file:$keyfile" --hostname="$TS_HOSTNAME"; then
-      rm -f "$keyfile"
-      die "tailscale up failed with TAILSCALE_AUTHKEY (expired or already used one-time key?)"
-    fi
-    rm -f "$keyfile"
-    STATUS="done (joined as $TS_HOSTNAME)"
-  elif [[ $state == Stopped ]]; then
-    timeout 60 tailscale up --hostname="$TS_HOSTNAME" || true
-    STATUS="done (reconnected)"
+  log "SSH keys present for: ${with_keys[*]}"
+  if [[ -f $SSHD_DROPIN ]] && [[ $(cat "$SSHD_DROPIN") == "$SSHD_DROPIN_CONTENT" ]]; then
+    STATUS="skipped (drop-in present)"
+  elif ((DRY_RUN)); then
+    log "[dry-run] would write $SSHD_DROPIN (PasswordAuthentication no, KbdInteractiveAuthentication no, PermitRootLogin prohibit-password), check with sshd -t, reload ssh"
+    STATUS="would enforce key-only"
+    return
   else
-    warn "Tailscale is installed but this node is not logged in (state: ${state:-unknown}) and TAILSCALE_AUTHKEY is empty."
-    warn "Run:  sudo tailscale up --hostname=$TS_HOSTNAME   (open the printed login URL), then re-run setup or deploy/standin up."
-    STATUS="NOT JOINED (run tailscale up)"
+    mkdir -p "$(dirname "$SSHD_DROPIN")"
+    printf '%s\n' "$SSHD_DROPIN_CONTENT" >"$SSHD_DROPIN"
+    chmod 644 "$SSHD_DROPIN"
+    if ! "$sshd" -t; then
+      rm -f "$SSHD_DROPIN"
+      warn "sshd -t rejected the configuration: removed $SSHD_DROPIN, SSH settings unchanged"
+      STATUS="FAILED (sshd -t), left unchanged"
+      return
+    fi
+    # A reload keeps existing sessions open.
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd
+    STATUS="done (key-only; test a NEW ssh login before closing this one)"
+  fi
+  ((DRY_RUN)) && return
+  eff="$("$sshd" -T 2>/dev/null | awk '$1 == "passwordauthentication" || $1 == "kbdinteractiveauthentication" { printf "%s=%s ", $1, $2 }')"
+  if [[ $eff != *"passwordauthentication=no"* || $eff != *"kbdinteractiveauthentication=no"* ]]; then
+    warn "sshd still reports: ${eff:-unknown}. Another file wins (is 'Include /etc/ssh/sshd_config.d/*.conf' at the top of /etc/ssh/sshd_config?)"
+    STATUS="WARNING (password auth still on)"
+  fi
+}
+
+# ensure_public_ip: fill STANDIN_PUBLIC_IP when empty (detect, else ask); warn when it is stale.
+ensure_public_ip() {
+  local cur ip local_ips
+  cur="$(env_get STANDIN_PUBLIC_IP "")"
+  ip="$(detect_public_ip || true)"
+  local_ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' | tr '\n' ' ' || true)"
+  if [[ -n $cur ]]; then
+    if ! valid_ipv4 "$cur"; then
+      warn "STANDIN_PUBLIC_IP=$cur in .env is not an IPv4 address"
+    elif [[ -n $ip && $ip != "$cur" ]]; then
+      warn "STANDIN_PUBLIC_IP in .env is $cur, but this server is seen as $ip (a new instance?)."
+      warn "WebRTC will fail with the old address: blank STANDIN_PUBLIC_IP in .env and re-run setup, then restart the stack."
+    else
+      log "public IP: $cur (from .env)"
+    fi
+    return 0
+  fi
+  if [[ -z $ip ]] && [[ -t 0 ]] && ((!DRY_RUN)); then
+    warn "could not detect the public IP (no answer from api.ipify.org, ifconfig.me, icanhazip.com)"
+    read -r -p "Public IPv4 address of this server (Enter to skip): " ip || true
+    valid_ipv4 "$ip" || ip=""
+  fi
+  if [[ -z $ip ]]; then
+    warn "STANDIN_PUBLIC_IP is empty and could not be detected: set it in .env (the stack will not start without it)"
+    return 0
+  fi
+  if [[ " $local_ips " != *" $ip "* ]]; then
+    log "public IP $ip is not on any interface (${local_ips:-none}): 1:1 NAT, normal on clouds"
+  fi
+  if ((DRY_RUN)); then
+    log "[dry-run] would set STANDIN_PUBLIC_IP=$ip in .env"
+  elif [[ -f $ENV_FILE ]]; then
+    ensure_env_key STANDIN_PUBLIC_IP "$ip" || true
+    log "set STANDIN_PUBLIC_IP=$ip in .env (detected; change it there if wrong)"
   fi
 }
 
@@ -438,20 +550,43 @@ step_env_and_dirs() {
     chmod 600 "$ENV_FILE"
     log "created .env from .env.example (mode 600)"
   fi
+  local key
   if [[ -f $ENV_FILE ]] && ((!DRY_RUN)); then
     if ensure_env_key SEARXNG_SECRET "$(openssl rand -hex 32)"; then
       log "generated SEARXNG_SECRET in .env"
     fi
+    # 32 random bytes, URL-safe base64 without padding (43 characters).
+    if ensure_env_key STANDIN_API_TOKEN "$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')"; then
+      log "generated STANDIN_API_TOKEN in .env"
+    fi
     chmod 600 "$ENV_FILE"
   elif ((DRY_RUN)); then
-    if [[ ! -f $ENV_FILE ]] || ! grep -qE '^SEARXNG_SECRET=.' "$ENV_FILE"; then
-      log "[dry-run] would generate SEARXNG_SECRET"
-    fi
+    for key in SEARXNG_SECRET STANDIN_API_TOKEN; do
+      if [[ ! -f $ENV_FILE ]] || ! grep -qE "^${key}=." "$ENV_FILE"; then
+        log "[dry-run] would generate $key"
+      fi
+    done
   fi
-  for d in "$MODELS_DIR"/{llm,stt,tts,embed,vad,avatar} "$DATA_DIR"/{logs,knowledge,calls}; do
+  # Where the token is, never the token itself (this output goes to the setup log).
+  local token
+  token="$(env_get STANDIN_API_TOKEN "")"
+  if [[ -n $token ]]; then
+    log "API token: STANDIN_API_TOKEN in $ENV_FILE (${#token} characters). Put the same value in the"
+    log "           Windows client's .env; print it with: deploy/standin token"
+    ((${#token} >= 32)) || warn "STANDIN_API_TOKEN is shorter than 32 characters: blank it in .env and re-run setup to generate a strong one"
+  fi
+  ensure_public_ip
+  for d in "$MODELS_DIR"/{llm,stt,tts,embed,vad,avatar} "$DATA_DIR"/{logs,knowledge,calls} \
+    "$DATA_DIR"/caddy/{data,config}; do
     [[ -d $d ]] && continue
     run mkdir -p "$d"
   done
+  # Caddy (root in its container) keeps its private keys and internal CA here. The orchestrator
+  # mounts all of DATA_DIR as uid 10001, so close the folder to it.
+  if [[ -d $DATA_DIR/caddy ]] && [[ $(stat -c '%u %a' "$DATA_DIR/caddy") != "0 700" ]]; then
+    run chown root:root "$DATA_DIR/caddy"
+    run chmod 700 "$DATA_DIR/caddy"
+  fi
   # The orchestrator container runs as uid 10001 and must be able to write call data.
   if [[ -d $DATA_DIR ]] && [[ $(stat -c %u "$DATA_DIR") != "$(env_get STANDIN_UID 10001)" ]]; then
     run chown "$(env_get STANDIN_UID 10001):$(env_get STANDIN_GID 10001)" "$DATA_DIR"
@@ -506,12 +641,9 @@ step_models() {
 
 # Values docker compose needs only to parse the file during pull/build.
 prepare_compose_env() {
-  local ip
-  ip="$(env_get TAILSCALE_IP "")"
-  if [[ -z $ip ]] && have tailscale; then
-    ip="$(tailscale ip -4 2>/dev/null | head -n1 || true)"
+  if [[ -z $(env_get STANDIN_PUBLIC_IP "") ]]; then
+    export STANDIN_PUBLIC_IP="192.0.2.1"   # documentation address, only to parse the file
   fi
-  export TAILSCALE_IP="${ip:-127.0.0.1}"
   if [[ -z $(env_get SEARXNG_SECRET "") ]]; then
     export SEARXNG_SECRET="dry-run-placeholder"
   fi
@@ -578,6 +710,49 @@ step_start() {
   run "$SCRIPT_DIR/standin" up
 }
 
+# Without a domain, Caddy signs the server certificate with its own CA. The Windows client
+# must trust that CA's root certificate: copy it out to DATA_DIR/caddy-root.crt.
+CA_COPY="$DATA_DIR/caddy-root.crt"
+step_caddy_ca() {
+  local domain src cid
+  domain="$(env_get STANDIN_DOMAIN "")"
+  if [[ -n $domain ]]; then
+    STATUS="skipped (STANDIN_DOMAIN: public cert)"
+    return
+  fi
+  src="$DATA_DIR/caddy/data/caddy/pki/authorities/local/root.crt"
+  if ((DRY_RUN)); then
+    log "[dry-run] once Caddy runs, would copy its root CA to $CA_COPY"
+    STATUS="would copy when Caddy is up"
+    return
+  fi
+  cid="$(dc ps -q caddy 2>/dev/null | head -n1 || true)"
+  if [[ -n $cid && ! -s $src ]]; then
+    log "waiting for Caddy to create its internal CA"
+    for _ in $(seq 1 30); do
+      [[ -s $src ]] && break
+      sleep 2
+    done
+  fi
+  if [[ ! -s $src ]]; then
+    STATUS="pending (start the stack, re-run setup)"
+    log "Caddy has not created its CA yet: after deploy/standin up, run sudo ./deploy/setup.sh --skip-models again"
+    return
+  fi
+  if cmp -s "$src" "$CA_COPY"; then
+    STATUS="skipped (up to date)"
+  else
+    install -m 644 "$src" "$CA_COPY"
+    STATUS="done"
+  fi
+  log "Caddy root CA (public certificate, not a secret): $CA_COPY"
+  log "  $(openssl x509 -noout -fingerprint -sha256 -in "$CA_COPY")"
+  log "  copy it to the Windows PC, for example in PowerShell there:"
+  # shellcheck disable=SC2016  # $env:USERPROFILE is PowerShell syntax, printed literally
+  log "    scp <user>@$(env_get STANDIN_PUBLIC_IP '<server-ip>'):$CA_COPY "'$env:USERPROFILE\standin\caddy-root.crt'
+  log '  and set in the client'"'"'s .env:  STANDIN_TLS_CA=C:\Users\<you>\standin\caddy-root.crt'  log "  It stays valid across restarts and new instances while DATA_DIR/caddy is kept."
+}
+
 # ---------------------------------------------------------------- run
 run_step "Preflight" step_preflight
 run_step "apt prerequisites" step_packages
@@ -586,9 +761,12 @@ if ((!MODELS_ONLY)); then
   run_step "Docker + compose plugin" step_docker
   run_step "Docker data-root (optional)" step_docker_data_root
   run_step "NVIDIA Container Toolkit" step_nvidia_toolkit
-  run_step "Tailscale" step_tailscale
 fi
 run_step ".env and directories" step_env_and_dirs
+if ((!MODELS_ONLY)); then
+  run_step "Firewall (ufw)" step_firewall
+  run_step "Key-only SSH" step_ssh_keys_only
+fi
 if ((!SKIP_MODELS)); then
   run_step "Model downloads" step_models
 fi
@@ -596,6 +774,7 @@ if ((!MODELS_ONLY)); then
   run_step "Docker images (pull + build)" step_images
   run_step "GPU visible inside Docker" step_gpu_in_docker
   run_step "Start stack" step_start
+  run_step "Caddy root CA for the client" step_caddy_ca
 fi
 
 # ---------------------------------------------------------------- summary
@@ -613,4 +792,6 @@ if ((DRY_RUN)); then
 elif ((!MODELS_ONLY)); then
   log "next:  deploy/standin up      (first start loads the 32B model: several minutes)"
   log "       deploy/check_m1.sh     (M1 acceptance checks)"
+  log "Provider firewall (Lambda dashboard): allow only 22/tcp, 443/tcp and $(env_get WEBRTC_PORT_MIN 50000)-$(env_get WEBRTC_PORT_MAX 50100)/udp."
+  log "Docker-published ports bypass ufw, so that outer firewall is the real second layer."
 fi

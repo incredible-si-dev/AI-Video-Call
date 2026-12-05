@@ -5,8 +5,12 @@
 # Compose only auto-loads ".env" from the project directory, which is deploy/ here,
 # and the secrets file lives at the repository root, hence --env-file.
 #
-# Network exposure: only the orchestrator is published, and only on the Tailscale
-# address. Everything else is reachable on the internal compose network only.
+# Network exposure (see docs/network.md). Only two things are published on the public IP:
+#   443/tcp                   Caddy (HTTPS; token-protected API and signalling) -> orchestrator:8080
+#   WEBRTC_PORT_MIN-MAX/udp   the orchestrator's WebRTC (ICE) sockets, 1:1 (default 50000-50100)
+# The model services (vLLM, STT, TTS, embeddings, avatar, SearXNG) are reachable on the
+# internal compose network only. Docker publishes ports past ufw, so do not add "ports:"
+# anywhere else; deploy/check_m1.sh fails when anything else is published.
 
 name: standin
 
@@ -209,18 +213,25 @@ services:
       - "8080"
     restart: unless-stopped
     user: "${STANDIN_UID:-10001}:${STANDIN_GID:-10001}"
-    # Secrets (TELEGRAM_BOT_TOKEN, SMTP_PASSWORD, GITHUB_TOKEN, PC_AGENT_TOKEN, ...)
-    # arrive as environment variables. Note this passes the whole .env, including
-    # TAILSCALE_AUTHKEY if you left it there: blank it after the first join.
+    # Secrets (STANDIN_API_TOKEN, TELEGRAM_BOT_TOKEN, SMTP_PASSWORD, GITHUB_TOKEN, PC_AGENT_TOKEN, ...)
+    # arrive as environment variables: this passes the whole .env. The token is deliberately
+    # not interpolated in this file, so "docker compose config" never prints it.
     env_file:
       - ../.env
+    environment:
+      STANDIN_PUBLIC_IP: "${STANDIN_PUBLIC_IP:?STANDIN_PUBLIC_IP is empty, run deploy/setup.sh or put the server's public IPv4 in .env}"
+      WEBRTC_PORT_MIN: "${WEBRTC_PORT_MIN:-50000}"
+      WEBRTC_PORT_MAX: "${WEBRTC_PORT_MAX:-50100}"
     volumes:
       - ../config:/app/config:ro
       - ${DATA_DIR:-/data/standin}:/app/data
       # Silero VAD runs in this process (engines.vad_model_path, default /models/vad/silero/silero_vad.onnx).
       - ${MODELS_DIR:-/data/models}:/models:ro
+    # HTTP (8080) is not published: Caddy reaches it on the compose network.
+    # The WebRTC UDP range is published 1:1 on all interfaces; the orchestrator binds its ICE
+    # sockets inside this range and advertises STANDIN_PUBLIC_IP in its answers.
     ports:
-      - "${TAILSCALE_IP:?TAILSCALE_IP is not set: join Tailscale first (deploy/standin fills it in from tailscale ip -4)}:8080:8080"
+      - "${WEBRTC_PORT_MIN:-50000}-${WEBRTC_PORT_MAX:-50100}:${WEBRTC_PORT_MIN:-50000}-${WEBRTC_PORT_MAX:-50100}/udp"
     depends_on:
       vllm:
         condition: service_healthy
@@ -244,9 +255,53 @@ services:
       start_period: 20s
     logging: *logging
 
+  # ---------------------------------------------------------------- HTTPS front
+  # Caddy terminates TLS on 443/tcp and proxies to the orchestrator (deploy/caddy/Caddyfile).
+  # Certificate, chosen by the two shell lines in "command":
+  #   STANDIN_DOMAIN set    Let's Encrypt for that name, TLS-ALPN challenge on 443 (no port 80)
+  #   STANDIN_DOMAIN empty  "tls internal" for STANDIN_PUBLIC_IP (Caddy's own CA; deploy/setup.sh
+  #                         copies its root to ${DATA_DIR}/caddy-root.crt for the client)
+  # No access log is configured, and Caddy redacts the Authorization header in its other logs.
+  # It does not wait for the orchestrator (it answers 502 until that is healthy), so its
+  # internal CA exists a few seconds after "deploy/standin up".
+  caddy:
+    image: caddy:${CADDY_IMAGE_TAG:-2.11.9-alpine}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ -n "$${STANDIN_DOMAIN}" ]; then export CADDY_SITE="$${STANDIN_DOMAIN}" CADDY_TLS=acme
+        else export CADDY_SITE="$${STANDIN_PUBLIC_IP}" CADDY_TLS=internal; fi
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+    restart: unless-stopped
+    # Only these two values, not the whole .env: Caddy never sees the API token.
+    environment:
+      STANDIN_DOMAIN: "${STANDIN_DOMAIN:-}"
+      STANDIN_PUBLIC_IP: "${STANDIN_PUBLIC_IP:?STANDIN_PUBLIC_IP is empty, run deploy/setup.sh or put the server's public IPv4 in .env}"
+    ports:
+      - "443:443/tcp"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${DATA_DIR:-/data/standin}/caddy/data:/data       # certificates, ACME account, internal CA
+      - ${DATA_DIR:-/data/standin}/caddy/config:/config   # Caddy's autosaved config
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    healthcheck:
+      # The admin API listens on localhost:2019 inside the container only.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 20s
+    logging: *logging
+
   # ---------------------------------------------------------------- debug only
-  # M1 acceptance from a laptop on the tailnet:
-  #   COMPOSE_PROFILES=debug deploy/standin up   ->   http://<tailscale-ip>:8000/v1/models
+  # vLLM's API for M1 acceptance from a laptop, through an SSH tunnel (never published publicly):
+  #   COMPOSE_PROFILES=debug deploy/standin up
+  #   ssh -L 8000:127.0.0.1:8000 <user>@<server>    then    http://127.0.0.1:8000/v1/models
   # A plain TCP relay, because a profile cannot add ports to another service.
   vllm-debug-port:
     profiles: [debug]
@@ -254,7 +309,7 @@ services:
     command: ["tcp-listen:8000,fork,reuseaddr", "tcp-connect:vllm:8000"]
     restart: unless-stopped
     ports:
-      - "${TAILSCALE_IP:?TAILSCALE_IP is not set}:8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       vllm:
         condition: service_healthy

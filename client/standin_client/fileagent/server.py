@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import logging
 import os
 from dataclasses import dataclass
@@ -177,6 +178,28 @@ def make_roots(cfg: FileAgentConfig) -> list[Root]:
     return roots
 
 
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")  # Tailscale addresses
+
+
+def check_bind_host(host: str) -> None:
+    """The agent is read-only but must never face the internet: loopback, or an explicitly configured
+    private address (RFC 1918, link-local, ULA, or Tailscale's 100.64.0.0/10). Never a wildcard or a name."""
+    try:
+        addr = ipaddress.ip_address(host.strip().strip("[]"))
+    except ValueError:
+        raise FileAgentError(
+            f"file_agent.host must be an IP address (loopback or a private address), got {host!r}"
+        ) from None
+    if addr.is_loopback:
+        return
+    private = addr.is_private or (addr.version == 4 and addr in _CGNAT)
+    if addr.is_unspecified or addr.is_multicast or not private:
+        raise FileAgentError(
+            f"file_agent.host {host!r} would expose the file agent beyond a private network; "
+            "use 127.0.0.1 or this PC's private address"
+        )
+
+
 def build_app(cfg: FileAgentConfig, token: Optional[str] = None) -> web.Application:
     secret = (token if token is not None else resolve_token(cfg)).encode("utf-8")
     if not secret.strip():
@@ -229,10 +252,11 @@ def build_app(cfg: FileAgentConfig, token: Optional[str] = None) -> web.Applicat
 class FileAgent:
     """Owns the aiohttp runner so the client app (or ``__main__``) can start and stop it."""
 
-    def __init__(self, cfg: FileAgentConfig) -> None:
+    def __init__(self, cfg: FileAgentConfig, token: Optional[str] = None) -> None:
+        check_bind_host(cfg.host)
         self.host = cfg.host
         self.port = cfg.port
-        self.app = build_app(cfg)  # raises FileAgentError for a bad config / empty token
+        self.app = build_app(cfg, token)  # raises FileAgentError for a bad config / empty token
         self._runner: Optional[web.AppRunner] = None
 
     async def start(self) -> None:

@@ -25,8 +25,8 @@ and model weights are downloaded onto the server by `deploy/setup.sh`.
 | diffusers 0.30.2, transformers 4.39.2 (avatar image) | pip | Apache-2.0 | Checked (PyPI metadata). |
 | librosa 0.11.0, chumpy 0.70 (avatar image) | pip | ISC, MIT | Checked (PyPI metadata). |
 | S3FD face-detector weights `s3fd-619a316812.pth` | `https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth`, baked into the avatar image at build time (sha256 `619a31681264d3f7f7fc7a16a42cbbe8b23f31a256f75a366e5a1bcd59b33543`) | **UNVERIFIED** | MuseTalk loads it for face detection (its README acknowledgements credit S3FD). The `face-alignment` code that hosts the link is BSD-3-Clause (GitHub), but no licence statement for this weight file was found and the terms of its training data were not reviewed. See flag 3 below. |
-| Docker Engine, NVIDIA Container Toolkit, Tailscale client | installed on the VM from vendor apt repos | Apache-2.0 / Apache-2.0 / BSD-3-Clause | **UNVERIFIED** here (well known, not re-checked). Not redistributed. |
-| Tailscale service | account-based | Proprietary terms of service | Paid or free tier chosen by the Client. |
+| Docker Engine, NVIDIA Container Toolkit | installed on the VM from vendor apt repos | Apache-2.0 / Apache-2.0 | **UNVERIFIED** here (well known, not re-checked). Not redistributed. |
+| Caddy (HTTPS reverse proxy) | `caddy:2.11.9-alpine` image | Apache-2.0 | **UNVERIFIED** here (well known, not re-checked). Not redistributed. |
 
 ## Model weights
 

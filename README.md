@@ -12,7 +12,7 @@ services.
 Windows PC (thin client)                         GPU server (all AI)
  call app ──speaker──► loopback capture ──audio──► VAD ► STT ► LLM (+ read-only tools) ► TTS ► avatar
  call app ◄─"CABLE Output" mic ◄── voice  ◄─┐                                               │
- call app ◄─"OBS Virtual Camera" ◄─ video ◄─┴──────────── WebRTC over Tailscale ◄────────────┘
+ call app ◄─"OBS Virtual Camera" ◄─ video ◄─┴──── WebRTC to the server's public IP ◄────────┘
 ```
 
 ## Repository

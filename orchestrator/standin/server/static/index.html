@@ -50,6 +50,7 @@
       <span>Bot: <span id="state" class="badge">idle</span></span>
     </div>
     <div class="row">
+      <input id="token" type="password" placeholder="API token" aria-label="API token" autocomplete="off">
       <button id="start" class="primary">Connect and start</button>
       <button id="stop" disabled>Stop call</button>
     </div>
@@ -199,11 +200,16 @@ async function connect() {
     pc.addEventListener('icegatheringstatechange', () => pc.iceGatheringState === 'complete' && res());
     setTimeout(res, 2000);
   });
+  const token = document.getElementById('token').value.trim();
+  sessionStorage.setItem('standin-token', token);  // this tab only; never put in the URL
   const resp = await fetch('/api/offer', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
     body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type, client: 'web' }),
   });
-  if (!resp.ok) { log('sys', 'error', 'Server refused the offer (HTTP ' + resp.status + ')'); cleanup(); return; }
+  if (!resp.ok) {
+    log('sys', 'error', resp.status === 401 ? 'The server rejected the API token' : 'Server refused the offer (HTTP ' + resp.status + ')');
+    cleanup(); return;
+  }
   await pc.setRemoteDescription(await resp.json());
 }
 
@@ -224,6 +230,9 @@ $('redisclose').onclick = () => send({ type: 'redisclose' });
 function sendText() { const v = $('text').value.trim(); if (v) { send({ type: 'inject_text', text: v }); $('text').value = ''; } }
 $('send').onclick = sendText;
 $('text').onkeydown = e => { if (e.key === 'Enter') sendText(); };
+</script>
+<script>
+  document.getElementById('token').value = sessionStorage.getItem('standin-token') || '';
 </script>
 </body>
 </html>

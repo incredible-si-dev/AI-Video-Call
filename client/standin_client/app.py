@@ -8,11 +8,15 @@ from typing import Any, Callable, Optional
 
 from . import protocol
 from .audio_capture import LoopbackAudioTrack, LoopbackCapture
+from .api import ServerAccess
 from .audio_out import AudioOut
 from .config import ClientConfig
 from .connection import Connection
 from .fileagent import FileAgent, FileAgentError
 from .hotkeys import HotkeyManager
+from .ice import local_ice_servers, restrict_ice_interfaces
+from .pcsync import PcSync
+from .settings import Settings
 from .state import ClientState
 from .takeover import Takeover
 from .video_out import VideoOut
@@ -55,8 +59,9 @@ class Controls:
 
 
 class App:
-    def __init__(self, config: ClientConfig, ui: bool = True) -> None:
+    def __init__(self, config: ClientConfig, settings: Settings, ui: bool = True) -> None:
         self.config = config
+        self.settings = settings
         self.use_ui = ui
         self.state = ClientState()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -64,6 +69,7 @@ class App:
         self._ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.controls: Optional[Controls] = None
+        self.pc_sync: Optional[PcSync] = None
 
     # --- thread-safe entry points (UI / hotkey threads) --------------------------------------
 
@@ -95,6 +101,9 @@ class App:
 
     def redisclose(self) -> None:
         self.call(lambda: self.controls.redisclose())
+
+    def sync_pc_now(self) -> None:
+        self.call(lambda: self.pc_sync.request_now() if self.pc_sync is not None else None)
 
     def shutdown(self) -> None:
         loop, stop = self._loop, self._stop
@@ -133,7 +142,25 @@ class App:
             self.state.update(error="client crashed, see log")
         finally:
             self._ready.set()
-            loop.close()
+            self._close_loop(loop)
+
+    @staticmethod
+    def _close_loop(loop: asyncio.AbstractEventLoop, timeout: float = 5.0) -> None:
+        """The peer connections are already closed by ``_main``. On Windows the proactor loop can hang in
+        ``close()`` on leftover UDP sockets, so close it on a helper thread and give up after ``timeout``."""
+        try:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                loop.run_until_complete(asyncio.wait(pending, timeout=timeout))
+        except Exception:
+            log.exception("cancelling leftover tasks")
+        closer = threading.Thread(target=loop.close, name="loop-close", daemon=True)
+        closer.start()
+        closer.join(timeout)
+        if closer.is_alive():
+            log.warning("event loop did not close within %.0f s; exiting anyway", timeout)
 
     def _try(self, label: str, fn: Callable[[], Any]) -> bool:
         """Start an optional hardware component; a failure is shown in the UI, not fatal."""
@@ -150,6 +177,12 @@ class App:
         loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
         state = self.state
+        state.update(server=self.settings.server_host)
+        access = ServerAccess.from_settings(self.settings)
+        try:
+            restrict_ice_interfaces(self.settings.ice_interfaces, self.settings.server_host)
+        except OSError as exc:
+            state.update(error=f"STANDIN_ICE_INTERFACES=auto: {exc}")
 
         video_out = VideoOut(cfg.video.width, cfg.video.height, cfg.video.fps)
         audio_out = AudioOut(cfg.audio.output_device, cfg.audio.jitter_target_ms, cfg.audio.jitter_max_ms)
@@ -169,8 +202,8 @@ class App:
                 video_out.push_bot_frame(frame.to_ndarray(format="rgb24"))
 
         conn = Connection(
-            cfg.server.url, state, audio_track=track, on_audio=audio_out.push, on_video=on_video,
-            on_message=on_message,
+            access, state, audio_track=track, on_audio=audio_out.push, on_video=on_video,
+            on_message=on_message, ice_servers=local_ice_servers(self.settings),
         )
 
         def on_report(report: protocol.LatencyReport) -> None:
@@ -207,7 +240,7 @@ class App:
         agent: Optional[FileAgent] = None
         if cfg.file_agent.enabled:
             try:
-                agent = FileAgent(cfg.file_agent)
+                agent = FileAgent(cfg.file_agent, self.settings.agent_token or None)
                 await agent.start()
             except (FileAgentError, OSError) as exc:
                 log.error("file agent not started: %s", exc)
@@ -215,6 +248,8 @@ class App:
                 agent = None
 
         conn_task = asyncio.ensure_future(conn.run())
+        self.pc_sync = PcSync(access, cfg.pc_sync, state)
+        sync_task = asyncio.ensure_future(self.pc_sync.run())  # background task; never blocks the call media
         self._ready.set()
         try:
             await self._stop.wait()
@@ -224,7 +259,8 @@ class App:
             takeover.shutdown()
             await conn.close()
             conn_task.cancel()
-            await asyncio.gather(conn_task, return_exceptions=True)
+            sync_task.cancel()
+            await asyncio.gather(conn_task, sync_task, return_exceptions=True)
             for label, fn in (("loopback capture", capture.stop), ("audio output", audio_out.stop),
                               ("virtual camera", video_out.stop)):
                 try:

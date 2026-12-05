@@ -8,19 +8,21 @@ from typing import Any, Callable, Optional
 import aiohttp
 from aiortc import (
     MediaStreamTrack,
-    RTCConfiguration,
+    RTCIceServer,
     RTCPeerConnection,
     RTCSessionDescription,
 )
 from aiortc.mediastreams import MediaStreamError
 
-from . import protocol
+from . import ice, protocol
+from .api import AuthRejected, ServerAccess
 from .state import ClientState
 
 log = logging.getLogger(__name__)
 
 BACKOFF_SCHEDULE = (1.0, 2.0, 4.0, 8.0, 15.0)  # seconds; the last value is the cap
 PING_INTERVAL_S = 3.0
+AUTH_BACKOFF_S = 60.0  # after a 401: the token is wrong, so retry only rarely
 
 
 class Backoff:
@@ -47,9 +49,11 @@ def should_resend_start(start_requested: bool, session_ended: bool) -> bool:
 class Connection:
     def __init__(
         self,
-        server_url: str,
+        server: "str | ServerAccess",
         state: ClientState,
         *,
+        ice_servers: Optional[list[RTCIceServer]] = None,
+        auth_backoff: float = AUTH_BACKOFF_S,
         audio_track: Optional[MediaStreamTrack] = None,
         on_audio: Optional[Callable[[Any], None]] = None,
         on_video: Optional[Callable[[Any], None]] = None,
@@ -58,7 +62,11 @@ class Connection:
         ping_interval: float = PING_INTERVAL_S,
         connect_timeout: float = 20.0,
     ) -> None:
-        self._url = server_url.rstrip("/") + "/api/offer"
+        self._access = server if isinstance(server, ServerAccess) else ServerAccess(server)
+        self._url = self._access.url("/api/offer")
+        self._local_ice = list(ice_servers or [])
+        self._server_ice: list[RTCIceServer] = []  # from the last answer; used on the next reconnect
+        self._auth_backoff = auth_backoff
         self.state = state
         self._audio_track = audio_track
         self._on_audio = on_audio
@@ -102,9 +110,14 @@ class Connection:
         self._start_requested = False
         self.send(protocol.stop())
 
+    def ice_servers(self) -> list[RTCIceServer]:
+        """What the next peer connection will use: local TURN settings plus the server's last list."""
+        return ice.merge_ice_servers(self._local_ice, self._server_ice)
+
     async def run(self) -> None:
         """Connect, and reconnect with backoff until ``close()``."""
         while not self._closed:
+            auth_failed = False
             try:
                 await self._connect_once()
                 self.backoff.reset()
@@ -113,6 +126,10 @@ class Connection:
                 await self._down.wait()
             except asyncio.CancelledError:
                 raise
+            except AuthRejected as exc:
+                log.error("%s", exc)
+                self.state.update(error=str(exc))
+                auth_failed = True
             except Exception as exc:
                 log.warning("connection attempt failed: %s", exc)
                 self.state.update(error=f"connection: {exc}")
@@ -120,7 +137,7 @@ class Connection:
             if self._closed:
                 break
             self.state.set_connection("reconnecting")
-            delay = self.backoff.next_delay()
+            delay = self._auth_backoff if auth_failed else self.backoff.next_delay()
             log.info("reconnecting in %.0f s", delay)
             await asyncio.sleep(delay)
         self.state.set_connection("disconnected")
@@ -154,7 +171,7 @@ class Connection:
         await self._teardown()
         self._down = asyncio.Event()
         is_reconnect = self._start_requested
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        pc = RTCPeerConnection(ice.build_configuration(self._local_ice, self._server_ice))
         self._pc = pc
 
         if self._audio_track is not None:
@@ -203,10 +220,12 @@ class Connection:
         }
         timeout = aiohttp.ClientTimeout(total=self._connect_timeout)
         async with aiohttp.ClientSession(timeout=timeout) as http:
-            async with http.post(self._url, json=payload) as resp:
+            async with http.post(self._url, json=payload, **self._access.request_kwargs()) as resp:
+                self._access.raise_for_auth(resp.status)
                 if resp.status != 200:
                     raise RuntimeError(f"/api/offer returned HTTP {resp.status}")
                 answer = await resp.json()
+        self._server_ice = ice.parse_server_ice(answer.get("ice_servers"))
         await pc.setRemoteDescription(RTCSessionDescription(sdp=answer["sdp"], type=answer["type"]))
         await asyncio.wait_for(opened.wait(), self._connect_timeout)
 

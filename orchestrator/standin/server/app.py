@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import time
@@ -21,6 +22,7 @@ from ..postcall import CallResult, finish_call
 from ..tools.base import ToolRegistry
 from ..tools.knowledge_tools import knowledge_tools
 from ..tools.web_search import WebSearchTool
+from . import ice
 from .webrtc import BotAudioTrack, BotVideoTrack, read_call_audio
 
 log = logging.getLogger(__name__)
@@ -57,6 +59,7 @@ class Orchestrator:
         self._grace: asyncio.Task | None = None
         self._background: set[asyncio.Task] = set()
         self._sync_lock = asyncio.Lock()
+        self._pc_mirror: Any = None
         self._dark = np.zeros((self.engines.avatar.height, self.engines.avatar.width, 3), dtype=np.uint8)
 
     # ------------------------------------------------------------------ media sources
@@ -80,12 +83,12 @@ class Orchestrator:
 
     # ------------------------------------------------------------------ signalling
 
-    async def offer(self, sdp: str, kind: str) -> dict[str, str]:
+    async def offer(self, sdp: str, kind: str, local: bool = False) -> dict[str, Any]:
         await self._close_peer()
         if self._grace:
             self._grace.cancel()
             self._grace = None
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=ice.ice_servers(self.cfg)))
         self._pc = pc
         pc.addTrack(BotAudioTrack(self._pull_audio))
         pc.addTrack(BotVideoTrack(self._frame))
@@ -115,7 +118,12 @@ class Orchestrator:
 
         await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type=kind))
         await pc.setLocalDescription(await pc.createAnswer())
-        return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+        answer = pc.localDescription.sdp
+        # A peer on this machine (deploy/standin bench inside the container) reaches us directly;
+        # everyone else comes through Caddy and must be pointed at the public address.
+        if self.cfg.network.public_ip and not local:
+            answer = ice.advertise_public_ip(answer, self.cfg.network.public_ip)
+        return {"sdp": answer, "type": pc.localDescription.type, "ice_servers": ice.ice_servers_json(self.cfg)}
 
     async def _close_peer(self) -> None:
         pc, self._pc, self._channel = self._pc, None, None
@@ -205,6 +213,37 @@ class Orchestrator:
             self.last_sync = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **report.to_dict()}
             return self.last_sync
 
+    # PC folders pushed by the client (docs/protocol.md section 3)
+    def _mirror(self) -> Any:
+        from ..knowledge.pc_push import PcMirror, PushError
+
+        if self.index is None:
+            raise PushError(409, "knowledge is disabled")
+        if self.cfg.knowledge.pc_agent.url:
+            raise PushError(409, "the server pulls from knowledge.pc_agent.url; push is off")
+        if self._pc_mirror is None:
+            self._pc_mirror = PcMirror(self.cfg)
+        return self._pc_mirror
+
+    async def pc_manifest(self, data: Any) -> dict[str, Any]:
+        async with self._sync_lock:
+            mirror = self._mirror()
+            return await asyncio.to_thread(mirror.receive_manifest, data)
+
+    async def pc_file(self, root: str, rel: str, body: bytes, mtime: float | None) -> None:
+        async with self._sync_lock:
+            mirror = self._mirror()
+            await asyncio.to_thread(mirror.receive_file, root, rel, body, mtime)
+
+    async def pc_commit(self) -> dict[str, Any]:
+        async with self._sync_lock:
+            mirror = self._mirror()
+            report = await asyncio.to_thread(mirror.commit, self.index)
+            out = report.to_dict()
+            out["skipped"] = out["skipped_secret"] + out["skipped_other"]
+            log.info("pc push committed: %s", json.dumps({k: out[k] for k in ("added", "updated", "removed", "unchanged")}))
+            return out
+
     async def _sync_loop(self) -> None:
         minutes = self.cfg.knowledge.sync_interval_minutes
         while True:
@@ -229,6 +268,11 @@ class Orchestrator:
             log.error("background task failed", exc_info=task.exception())
 
     async def startup(self) -> None:
+        n = self.cfg.network
+        if n.port_min:
+            ice.pin_udp_ports(n.port_min, n.port_max)
+            log.info("WebRTC UDP ports pinned to %d-%d%s", n.port_min, n.port_max,
+                     f", advertised on {n.public_ip}" if n.public_ip else "")
         if self.index is not None and self.cfg.knowledge.sync_interval_minutes > 0:
             self._spawn(self._sync_loop())
 
@@ -260,7 +304,21 @@ class Orchestrator:
 
 
 def create_app(orch: Orchestrator) -> web.Application:
-    app = web.Application()
+    token = orch.cfg.secrets.api_token
+
+    @web.middleware
+    async def require_token(request: web.Request, handler: Any) -> web.StreamResponse:
+        # Every /api/* request needs the token, in the Authorization header only (never a URL,
+        # which would end up in logs). Without a configured token this is a local dev server:
+        # __main__ refuses to bind anything but loopback in that case.
+        if token and request.path.startswith("/api/"):
+            given = request.headers.get("Authorization", "")
+            if not hmac.compare_digest(given.encode(), f"Bearer {token}".encode()):
+                return web.json_response({"error": "missing or wrong API token"}, status=401)
+        return await handler(request)
+
+    max_body = int(orch.cfg.knowledge.max_file_mb * 1024 * 1024) + (1 << 20)
+    app = web.Application(middlewares=[require_token], client_max_size=max(max_body, 16 << 20))
     app[ORCH] = orch
 
     async def healthz(_: web.Request) -> web.Response:
@@ -278,7 +336,8 @@ def create_app(orch: Orchestrator) -> web.Application:
         if kind != "offer" or not isinstance(sdp, str):
             return web.json_response({"error": "type must be 'offer'"}, status=400)
         try:
-            return web.json_response(await orch.offer(sdp, kind))
+            local = request.remote in ("127.0.0.1", "::1")
+            return web.json_response(await orch.offer(sdp, kind, local=local))
         except Exception as exc:
             log.exception("could not answer the offer")
             return web.json_response({"error": f"bad offer: {type(exc).__name__}"}, status=400)
@@ -287,6 +346,39 @@ def create_app(orch: Orchestrator) -> web.Application:
         report = await orch.sync_knowledge()
         return web.json_response(report, status=409 if "error" in report else 200)
 
+    async def pc_call(fn: Any) -> web.Response:
+        from ..knowledge.pc_push import PushError
+
+        try:
+            return web.json_response(await fn())
+        except PushError as exc:
+            return web.json_response({"error": str(exc)}, status=exc.status)
+
+    async def pc_manifest(request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+        except ValueError:
+            return web.json_response({"error": "expected JSON"}, status=400)
+        return await pc_call(lambda: orch.pc_manifest(data))
+
+    async def pc_file(request: web.Request) -> web.Response:
+        root, rel = request.query.get("root", ""), request.query.get("path", "")
+        try:
+            mtime = float(request.headers["X-Mtime"]) if "X-Mtime" in request.headers else None
+        except ValueError:
+            return web.json_response({"error": "bad X-Mtime"}, status=400)
+        if request.content_length is not None and request.content_length > orch.cfg.knowledge.max_file_mb * 1024 * 1024:
+            return web.json_response({"error": "file too large"}, status=413)
+        body = await request.read()
+
+        async def go() -> dict[str, Any]:
+            await orch.pc_file(root, rel, body, mtime)
+            return {"ok": True}
+        return await pc_call(go)
+
+    async def pc_commit(_: web.Request) -> web.Response:
+        return await pc_call(orch.pc_commit)
+
     async def index_page(_: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC / "index.html")
 
@@ -294,6 +386,9 @@ def create_app(orch: Orchestrator) -> web.Application:
     app.router.add_get("/api/status", status)
     app.router.add_post("/api/offer", offer)
     app.router.add_post("/api/knowledge/sync", sync)
+    app.router.add_post("/api/pc/manifest", pc_manifest)
+    app.router.add_put("/api/pc/file", pc_file)
+    app.router.add_post("/api/pc/commit", pc_commit)
     app.router.add_get("/", index_page)
 
     async def on_startup(_: web.Application) -> None:
